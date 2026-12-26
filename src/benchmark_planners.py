@@ -482,12 +482,13 @@ def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
 def run_benchmark() -> tuple[list[ScenarioResult], list[dict[str, Any]]]:
     """执行完整对比基准并返回逐场景明细与聚合汇总。"""
     scenarios = build_default_scenarios()
-    planners = [
-        ("Pure Pursuit", PurePursuitAdapter()),
-        ("DWA", DWALocalPlanner(DWAConfig())),
-    ]
     results: list[ScenarioResult] = []
     for scenario in scenarios:
+        # 每个场景重新实例化规划器，避免内部转向偏好状态跨场景串扰
+        planners = [
+            ("Pure Pursuit", PurePursuitAdapter()),
+            ("DWA", DWALocalPlanner(DWAConfig())),
+        ]
         for name, planner in planners:
             results.append(run_scenario(name, planner, scenario))
     return results, summarize_results(results)
