@@ -1,0 +1,472 @@
+"""Pure Pursuit 与 DWA 局部规划器离线对比基准脚本。
+
+在统一的差速轮动力学约束、相同测试地图与确定性动态障碍物场景下，
+直接提取 src/nav_planner_node.py 中的真实 pure_pursuit 函数，并与
+src/dwa_local_planner.py 中的 DWALocalPlanner 进行公平对比。
+
+用法：
+    python src/benchmark_planners.py
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+import math
+import pathlib
+import sys
+import time
+from typing import Any, Callable
+
+SRC_DIR = pathlib.Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from dwa_local_planner import DWAConfig, DWALocalPlanner  # noqa: E402
+
+# 与 ros_nav_sim.py / nav_planner_node.py 保持一致的基准参数
+ROOM_HALF = 4.0
+ROBOT_RADIUS = 0.17
+DT = 0.10
+MAX_STEPS = 220
+GOAL_TOL = 0.28
+MAX_ACCEL_V = 1.00
+MAX_DECEL_V = 1.50
+MAX_ACCEL_W = 2.20
+V_MAX = 0.70
+W_MAX = 1.10
+
+# 与 ros_nav_sim.py 房间家具布局一致的静态 AABB 障碍 (xmin, xmax, ymin, ymax)
+ROOM_FURNITURE_BOXES: list[tuple[float, float, float, float]] = [
+    (-1.15, 1.15, 2.85, 3.75),    # 沙发底座
+    (-1.15, 1.15, 3.60, 3.76),    # 沙发靠背
+    (-0.80, 0.80, 0.875, 1.725),  # 茶几
+    (-2.61, -1.99, 0.99, 1.61),   # 左侧椅子
+    (1.99, 2.61, 0.99, 1.61),     # 右侧椅子
+    (2.84, 3.36, -2.86, -2.34),   # 花盆
+    (-3.675, -3.125, -1.05, 1.05),  # 电视柜
+    (1.50, 2.90, 3.15, 3.55),     # 书架
+]
+
+# 四周房间内壁 AABB 障碍
+ROOM_WALL_BOXES: list[tuple[float, float, float, float]] = [
+    (-4.12, 4.12, 4.00, 4.12),    # 北墙
+    (-4.12, 4.12, -4.12, -4.00),  # 南墙
+    (4.00, 4.12, -4.00, 4.00),    # 东墙
+    (-4.12, -4.00, -4.00, 4.00),  # 西墙
+]
+
+
+def _wrap_angle(angle: float) -> float:
+    """将弧度角归一化到 [-pi, pi]。"""
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    """将数值钳位到 [low, high]。"""
+    return max(low, min(high, value))
+
+
+def _load_repo_pure_pursuit() -> Callable[..., tuple[float, float]]:
+    """通过 AST 从 src/nav_planner_node.py 提取真实 pure_pursuit 及其常量。"""
+    nav_path = SRC_DIR / "nav_planner_node.py"
+    source = nav_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(nav_path))
+    wanted = {
+        "V_MAX",
+        "W_MAX",
+        "V_MIN",
+        "LOOKAHEAD",
+        "GOAL_TOL",
+        "TURN_IN_PLACE_RAD",
+        "pure_pursuit",
+    }
+    selected: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+            selected.append(node)
+        elif isinstance(node, ast.Assign):
+            targets = {
+                t.id for t in node.targets if isinstance(t, ast.Name)
+            } | {
+                elt.id
+                for t in node.targets
+                if isinstance(t, ast.Tuple)
+                for elt in t.elts
+                if isinstance(elt, ast.Name)
+            }
+            if targets & wanted:
+                selected.append(node)
+
+    mod = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    ns: dict[str, Any] = {"math": math}
+    exec(compile(mod, str(nav_path), "exec"), ns)
+    return ns["pure_pursuit"]
+
+
+class PurePursuitAdapter:
+    """将仓库原有 pure_pursuit 封装为统一的 compute_cmd(pose, vel, path, obstacles) 接口。"""
+
+    def __init__(self, pure_pursuit_fn: Callable[..., tuple[float, float]] | None = None) -> None:
+        self._fn = pure_pursuit_fn if pure_pursuit_fn is not None else _load_repo_pure_pursuit()
+
+    def compute_cmd(
+        self,
+        pose: tuple[float, float, float],
+        vel: tuple[float, float],
+        path: list[tuple[float, float]],
+        obstacles: list[Any] | None = None,
+    ) -> tuple[float, float]:
+        """调用原有 Pure Pursuit（几何跟踪控制器，忽略动态局部障碍列表）。"""
+        _ = (vel, obstacles)
+        if not path:
+            return (0.0, 0.0)
+        x, y, yaw = pose
+        gx, gy = path[-1]
+        dist_goal = math.hypot(gx - x, gy - y)
+        if dist_goal <= GOAL_TOL:
+            return (0.0, 0.0)
+        return self._fn(path, x, y, yaw, dist_goal)
+
+
+@dataclass(frozen=True)
+class BenchmarkScenario:
+    """单条确定性基准测试场景定义。"""
+
+    name: str
+    description: str
+    start: tuple[float, float, float]
+    path: list[tuple[float, float]]
+    obstacles_at: Callable[[float], list[Any]]
+    max_steps: int = MAX_STEPS
+
+
+@dataclass(frozen=True)
+class ScenarioResult:
+    """单个规划器在单个场景上的运行指标。"""
+
+    planner: str
+    scenario: str
+    reached: bool
+    collided: bool
+    min_clearance_m: float
+    avg_time_ms: float
+    smoothness_rad_s2: float
+    sim_time_s: float
+    steps: int
+
+
+def _point_to_aabb_dist(
+    px: float, py: float, box: tuple[float, float, float, float]
+) -> float:
+    x0, x1, y0, y1 = box
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
+    return math.hypot(dx, dy)
+
+
+def _compute_min_clearance(px: float, py: float, obstacles: list[Any]) -> float:
+    """计算机器人表面到当前帧所有障碍物的最小有符号净距（<0 表示发生碰撞）。"""
+    best = math.inf
+    for obs in obstacles:
+        if len(obs) == 2:
+            d = math.hypot(px - obs[0], py - obs[1]) - ROBOT_RADIUS
+        elif len(obs) == 3:
+            d = math.hypot(px - obs[0], py - obs[1]) - obs[2] - ROBOT_RADIUS
+        elif len(obs) == 4:
+            d = _point_to_aabb_dist(px, py, obs) - ROBOT_RADIUS
+        else:
+            continue
+        if d < best:
+            best = d
+    return best
+
+
+def _build_line_path(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    spacing: float = 0.25,
+) -> list[tuple[float, float]]:
+    """按固定间距插值生成折线参考路径点。"""
+    dist = math.hypot(end[0] - start[0], end[1] - start[1])
+    n = max(1, int(math.ceil(dist / spacing)))
+    return [
+        (
+            start[0] + (end[0] - start[0]) * k / n,
+            start[1] + (end[1] - start[1]) * k / n,
+        )
+        for k in range(n + 1)
+    ]
+
+
+def build_default_scenarios() -> list[BenchmarkScenario]:
+    """构建覆盖静态家具、突发障碍、动态横穿/迎面及窄道蛇形的 6 个基准场景。"""
+    room_static = ROOM_WALL_BOXES + ROOM_FURNITURE_BOXES
+    furniture_path = (
+        _build_line_path((-1.55, -1.20), (-1.45, 0.20))
+        + _build_line_path((-1.45, 0.20), (1.35, 0.20))[1:]
+        + _build_line_path((1.35, 0.20), (1.50, 1.35))[1:]
+    )
+
+    l_turn_path = (
+        _build_line_path((-0.40, 0.00), (1.50, 0.00))
+        + _build_line_path((1.50, 0.00), (1.50, 2.00))[1:]
+    )
+
+    def _dynamic_crossing(t: float) -> list[Any]:
+        # 在 x=1.7 处横向匀速往返穿越主通道，周期约 6.0 s
+        phase = t % 6.0
+        if phase <= 3.0:
+            y = -0.95 + 0.63 * phase
+        else:
+            y = 0.94 - 0.63 * (phase - 3.0)
+        return ROOM_WALL_BOXES + [(1.70, y, 0.22)]
+
+    def _dynamic_headon(t: float) -> list[Any]:
+        # 迎面逼近并带轻微侧偏的动态障碍物，到达 x=0.6 后停稳
+        x_obs = max(0.60, 2.95 - 0.42 * t)
+        return ROOM_WALL_BOXES + [(x_obs, 0.06, 0.22)]
+
+    def _sharp_turn_dynamic(t: float) -> list[Any]:
+        # 拐角处叠加侧向缓慢移动的干扰障碍
+        y_obs = 0.15 + 0.35 * math.sin(0.9 * t)
+        return ROOM_WALL_BOXES + [(1.55, y_obs, 0.20)]
+
+    return [
+        BenchmarkScenario(
+            name="static_furniture",
+            description="静态家具房间走廊绕行（对齐 ros_nav_sim 布局）",
+            start=(-1.55, -1.20, math.pi / 2),
+            path=furniture_path,
+            obstacles_at=lambda _t: list(room_static),
+        ),
+        BenchmarkScenario(
+            name="static_blocker",
+            description="直线路径中央突发未知静态圆障",
+            start=(0.0, 0.0, 0.0),
+            path=_build_line_path((0.0, 0.0), (3.20, 0.0)),
+            obstacles_at=lambda _t: ROOM_WALL_BOXES + [(1.60, 0.0, 0.25)],
+        ),
+        BenchmarkScenario(
+            name="dynamic_crossing",
+            description="动态障碍横向往返穿越主通道",
+            start=(0.0, 0.0, 0.0),
+            path=_build_line_path((0.0, 0.0), (3.30, 0.0)),
+            obstacles_at=_dynamic_crossing,
+        ),
+        BenchmarkScenario(
+            name="dynamic_headon",
+            description="动态障碍沿主航线迎面逼近",
+            start=(0.0, 0.0, 0.0),
+            path=_build_line_path((0.0, 0.0), (3.20, 0.0)),
+            obstacles_at=_dynamic_headon,
+        ),
+        BenchmarkScenario(
+            name="narrow_slalom",
+            description="交错双障碍蛇形窄道避让",
+            start=(0.0, 0.0, 0.0),
+            path=_build_line_path((0.0, 0.0), (3.40, 0.0)),
+            obstacles_at=lambda _t: ROOM_WALL_BOXES + [
+                (1.10, 0.26, 0.22),
+                (2.20, -0.26, 0.22),
+            ],
+        ),
+        BenchmarkScenario(
+            name="turn_with_dynamic",
+            description="90° 急转弯叠加拐角动态干扰障碍",
+            start=(-0.40, 0.0, 0.0),
+            path=l_turn_path,
+            obstacles_at=_sharp_turn_dynamic,
+        ),
+    ]
+
+
+def _step_diff_drive(
+    pose: tuple[float, float, float],
+    vel: tuple[float, float],
+    cmd: tuple[float, float],
+    dt: float = DT,
+) -> tuple[tuple[float, float, float], tuple[float, float]]:
+    """按统一的加减速度与最大速度约束推进差速轮仿真一步。"""
+    cur_v, cur_w = vel
+    cmd_v = _clamp(float(cmd[0]), 0.0, V_MAX)
+    cmd_w = _clamp(float(cmd[1]), -W_MAX, W_MAX)
+
+    next_v = _clamp(cmd_v, cur_v - MAX_DECEL_V * dt, cur_v + MAX_ACCEL_V * dt)
+    next_w = _clamp(cmd_w, cur_w - MAX_ACCEL_W * dt, cur_w + MAX_ACCEL_W * dt)
+
+    x, y, yaw = pose
+    if abs(next_w) < 1e-6:
+        nx = x + next_v * math.cos(yaw) * dt
+        ny = y + next_v * math.sin(yaw) * dt
+        nyaw = yaw
+    else:
+        r = next_v / next_w
+        nyaw = yaw + next_w * dt
+        nx = x + r * (math.sin(nyaw) - math.sin(yaw))
+        ny = y + r * (math.cos(yaw) - math.cos(nyaw))
+        nyaw = _wrap_angle(nyaw)
+    return (nx, ny, nyaw), (next_v, next_w)
+
+
+def run_scenario(
+    planner_name: str,
+    planner: Any,
+    scenario: BenchmarkScenario,
+) -> ScenarioResult:
+    """运行单个规划器在单个场景中的完整离线闭环仿真并采集指标。"""
+    pose = scenario.start
+    vel = (0.0, 0.0)
+    gx, gy = scenario.path[-1]
+
+    min_clearance = math.inf
+    collided = False
+    reached = False
+    total_cmd_s = 0.0
+    w_jerk_sum = 0.0
+    steps = 0
+
+    for step in range(scenario.max_steps):
+        sim_t = step * DT
+        obs = scenario.obstacles_at(sim_t)
+        clr = _compute_min_clearance(pose[0], pose[1], obs)
+        if clr < min_clearance:
+            min_clearance = clr
+        if clr <= 0.0:
+            collided = True
+
+        if math.hypot(gx - pose[0], gy - pose[1]) <= GOAL_TOL:
+            reached = True
+            break
+
+        t0 = time.perf_counter()
+        cmd = planner.compute_cmd(pose, vel, scenario.path, obs)
+        total_cmd_s += time.perf_counter() - t0
+
+        prev_w = vel[1]
+        pose, vel = _step_diff_drive(pose, vel, cmd, DT)
+        w_jerk_sum += abs(vel[1] - prev_w) / DT
+        steps += 1
+
+    # 检查末帧到达状态与净距
+    final_obs = scenario.obstacles_at(steps * DT)
+    final_clr = _compute_min_clearance(pose[0], pose[1], final_obs)
+    if final_clr < min_clearance:
+        min_clearance = final_clr
+    if final_clr <= 0.0:
+        collided = True
+    if not reached and math.hypot(gx - pose[0], gy - pose[1]) <= GOAL_TOL:
+        reached = True
+
+    avg_ms = (total_cmd_s / max(1, steps)) * 1000.0
+    smoothness = w_jerk_sum / max(1, steps)
+    return ScenarioResult(
+        planner=planner_name,
+        scenario=scenario.name,
+        reached=reached,
+        collided=collided,
+        min_clearance_m=min_clearance,
+        avg_time_ms=avg_ms,
+        smoothness_rad_s2=smoothness,
+        sim_time_s=round(steps * DT, 2),
+        steps=steps,
+    )
+
+
+def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
+    """按规划器聚合并计算到达率、无碰撞到达率、最小障碍距离、平均耗时与平滑度。"""
+    grouped: dict[str, list[ScenarioResult]] = {}
+    for item in results:
+        grouped.setdefault(item.planner, []).append(item)
+
+    summaries: list[dict[str, Any]] = []
+    for name, items in grouped.items():
+        n = len(items)
+        reached_cnt = sum(1 for r in items if r.reached)
+        safe_reached_cnt = sum(1 for r in items if r.reached and not r.collided)
+        collided_cnt = sum(1 for r in items if r.collided)
+        worst_clr = min(r.min_clearance_m for r in items)
+        mean_clr = sum(r.min_clearance_m for r in items) / max(1, n)
+        avg_ms = sum(r.avg_time_ms for r in items) / max(1, n)
+        smoothness = sum(r.smoothness_rad_s2 for r in items) / max(1, n)
+        summaries.append(
+            {
+                "planner": name,
+                "scenarios": n,
+                "arrival_rate_pct": (reached_cnt / max(1, n)) * 100.0,
+                "safe_arrival_rate_pct": (safe_reached_cnt / max(1, n)) * 100.0,
+                "reached": reached_cnt,
+                "safe_reached": safe_reached_cnt,
+                "collisions": collided_cnt,
+                "min_clearance_worst_m": worst_clr,
+                "min_clearance_mean_m": mean_clr,
+                "avg_time_ms": avg_ms,
+                "smoothness_rad_s2": smoothness,
+            }
+        )
+    return summaries
+
+
+def run_benchmark() -> tuple[list[ScenarioResult], list[dict[str, Any]]]:
+    """执行完整对比基准并返回逐场景明细与聚合汇总。"""
+    scenarios = build_default_scenarios()
+    planners = [
+        ("Pure Pursuit", PurePursuitAdapter()),
+        ("DWA", DWALocalPlanner(DWAConfig())),
+    ]
+    results: list[ScenarioResult] = []
+    for scenario in scenarios:
+        for name, planner in planners:
+            results.append(run_scenario(name, planner, scenario))
+    return results, summarize_results(results)
+
+
+def format_markdown_tables(
+    results: list[ScenarioResult],
+    summaries: list[dict[str, Any]],
+) -> str:
+    """将对比结果格式化为清爽易读的 Markdown 表格。"""
+    lines: list[str] = []
+    lines.append("### 汇总对比表（Pure Pursuit vs DWA）")
+    lines.append("")
+    lines.append(
+        "| 规划器 | 到达率 | 无碰撞到达率 | 碰撞场景数 | 最小障碍距离(全局最差/均值, m) | 平均耗时(ms) | 轨迹平滑度(rad/s², 越小越平) |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    for s in summaries:
+        lines.append(
+            f"| {s['planner']} "
+            f"| {s['arrival_rate_pct']:.1f}% ({s['reached']}/{s['scenarios']}) "
+            f"| {s['safe_arrival_rate_pct']:.1f}% ({s['safe_reached']}/{s['scenarios']}) "
+            f"| {s['collisions']}/{s['scenarios']} "
+            f"| {s['min_clearance_worst_m']:+.3f} / {s['min_clearance_mean_m']:+.3f} "
+            f"| {s['avg_time_ms']:.3f} "
+            f"| {s['smoothness_rad_s2']:.3f} |"
+        )
+
+    lines.append("")
+    lines.append("### 分场景明细")
+    lines.append("")
+    lines.append(
+        "| 场景 | 规划器 | 到达 | 碰撞 | 最小障碍距离(m) | 平均耗时(ms) | 平滑度(rad/s²) | 用时(s) |"
+    )
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+    for r in results:
+        reached_txt = "是" if r.reached else "否"
+        collided_txt = "是" if r.collided else "否"
+        lines.append(
+            f"| {r.scenario} | {r.planner} | {reached_txt} | {collided_txt} "
+            f"| {r.min_clearance_m:+.3f} | {r.avg_time_ms:.3f} | {r.smoothness_rad_s2:.3f} | {r.sim_time_s:.1f} |"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    """命令行入口：运行对比基准并打印表格。"""
+    results, summaries = run_benchmark()
+    print(format_markdown_tables(results, summaries))
+
+
+if __name__ == "__main__":
+    main()
