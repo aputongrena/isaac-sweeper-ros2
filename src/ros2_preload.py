@@ -16,7 +16,8 @@ import os
 CORE = os.environ.get("ISAACSIM_ROS2_CORE", "")  # <isaacsim>/exts/isaacsim.ros2.core
 
 
-def preload_bundled_ros2(distro: str = "humble", verbose: bool = True):
+def preload_bundled_ros2(distro: str = "humble", verbose: bool = True) -> tuple[int, int]:
+    """使用 RTLD_GLOBAL 按绝对路径预加载内置 ROS2 动态库，返回 (成功数, 总数)。"""
     lib_dir = f"{CORE}/{distro}/lib"
     os.environ.setdefault("ROS_DISTRO", distro)
     os.environ.setdefault("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp")

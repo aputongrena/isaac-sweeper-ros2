@@ -38,7 +38,6 @@ preload_bundled_ros2("humble")
 sys.path.insert(0, f"{CORE}/{DISTRO}/rclpy")
 
 import carb  # noqa: E402
-import omni.graph.core  # noqa: E402
 import omni.kit.app  # noqa: E402
 import omni.replicator.core as rep  # noqa: E402
 import omni.timeline  # noqa: E402
@@ -62,12 +61,11 @@ from geometry_msgs.msg import Twist  # noqa: E402
 from nav_msgs.msg import Odometry  # noqa: E402
 from sensor_msgs.msg import LaserScan  # noqa: E402
 from tf2_msgs.msg import TFMessage  # noqa: E402
-from geometry_msgs.msg import TransformStamped, Twist as _Twist  # noqa: E402,F401
+from geometry_msgs.msg import TransformStamped  # noqa: E402
 
 
-def sim_stamp(t):
-    """Header stamp in SIMULATION time (frame/fps), not wall clock: the offscreen loop runs ~0.1x
-    real time, so wall-clock stamps would break any node that derives timeouts from them."""
+def sim_stamp(t: float) -> _Time:
+    """生成基于仿真时间（帧号/fps）的 ROS2 消息时间戳，避免离屏渲染慢速失配。"""
     s = _Time()
     s.sec = int(t)
     s.nanosec = int((t - int(t)) * 1e9)
@@ -325,7 +323,6 @@ curve.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
 curve.CreateCurveVertexCountsAttr([2])
 curve.CreatePointsAttr([Gf.Vec3f(0, 0, TRAIL_Z), Gf.Vec3f(0.01, 0, TRAIL_Z)])
 UsdShade.MaterialBindingAPI(curve.GetPrim()).Bind(mat_trail)
-trail_pts = []
 
 rp_main = rep.create.render_product(cam_main.GetPath(), (args.width, args.height))
 from omni.replicator.core import AnnotatorRegistry  # noqa: E402
@@ -342,7 +339,6 @@ cdt = carb.settings.get_settings().get("/physics/fixedTimeStep")
 timeline = omni.timeline.get_timeline_interface()
 timeline.play()
 
-XF = UsdGeom.XformCache(Usd.TimeCode.Default())
 BASE_PATH = "/World/Sweeper/Base"
 N_RAYS = 121
 FOV = math.radians(270.0)
@@ -360,7 +356,14 @@ def pose():
     return float(t[0]), float(t[1]), yaw
 
 
-def _ray_box(ox, oy, dx, dy, box):
+def _ray_box(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    box: tuple[float, float, float, float],
+) -> float | None:
+    """计算 2D 射线与轴对齐包围盒 (AABB) 的最近交点距离，无交点返回 None。"""
     xmin, xmax, ymin, ymax = box
     tn, tf = 0.0, RANGE_MAX
     for o, d, lo, hi in ((ox, dx, xmin, xmax), (oy, dy, ymin, ymax)):
@@ -377,7 +380,8 @@ def _ray_box(ox, oy, dx, dy, box):
     return tn
 
 
-def laser_scan_analytic(x, y, yaw):
+def laser_scan_analytic(x: float, y: float, yaw: float) -> list[float]:
+    """基于房间边界与家具 AABB 进行解析式 2D 激光测距。"""
     out = []
     for k in range(N_RAYS):
         a = yaw - FOV / 2 + FOV * k / (N_RAYS - 1)
@@ -516,7 +520,6 @@ def hud(img, lines, footer, ranges=None, yaw=0.0):
 
 os.makedirs(os.path.join(args.out, "frames_main"), exist_ok=True)
 trail = []
-last_cmd_t = time.time()
 mode = "PHYSX_DIFF_DRIVE"
 dist_total = 0.0
 prev = pose()
@@ -651,7 +654,7 @@ stats = {"frames": args.frames, "fps": args.fps, "mode": mode,
          "odom_hz": round(CNT["odom_pub"] / max(1e-6, (time.time() - t_start)), 2),
          "cmd_hz": round(CNT["cmd_recv"] / max(1e-6, (time.time() - t_start)), 2),
          "final_pose": records[-1] if records else None}
-with open(os.path.join(args.out, "sim_stats.json"), "w") as f:
+with open(os.path.join(args.out, "sim_stats.json"), "w", encoding="utf-8") as f:
     json.dump(stats, f, indent=2)
 print("[sim] STATS " + json.dumps(stats), flush=True)
 node.destroy_node()

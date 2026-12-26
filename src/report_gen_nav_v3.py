@@ -4,12 +4,14 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else "./out"
 MP4 = os.path.join(OUT, "sweeper_ros2_nav_v3_30fps.mp4")
 
 
-def load(name):
+def load(name: str) -> dict:
+    """从输出目录安全读取 JSON 统计文件，缺失或解析失败时返回空字典。"""
     p = os.path.join(OUT, name)
     if not os.path.exists(p):
         return {}
     try:
-        return json.load(open(p))
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
         return {}
 
@@ -65,6 +67,6 @@ md.append("## 4. 约束\n")
 md.append("- 未使用 sudo，未改动 570.211.01 驱动与内核；未干扰同机其他用户的 GPU 任务。")
 md.append("- 全程 headless + `setsid nohup` 后台运行，自动选空闲 5090；旧目录 `sweeper_ros2_v1/` 未改动。\n")
 
-with open(os.path.join(OUT, "nav_v3_report.md"), "w") as f:
+with open(os.path.join(OUT, "nav_v3_report.md"), "w", encoding="utf-8") as f:
     f.write("\n".join(md) + "\n")
 print("REPORT_WRITTEN", os.path.join(OUT, "nav_v3_report.md"))

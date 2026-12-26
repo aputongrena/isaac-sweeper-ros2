@@ -73,24 +73,29 @@ node.create_subscription(LaserScan, "/scan", on_scan, 10)
 node.create_subscription(Odometry, "/odom", on_odom, 10)
 
 
-def w2c(x, y):
-    i = int((x - OX) / RES)
-    j = int((y - OY) / RES)
+def w2c(x: float, y: float) -> tuple[int, int] | None:
+    """将世界坐标 (x, y) 转换为栅格索引 (i, j)，越界返回 None。"""
+    i = math.floor((x - OX) / RES)
+    j = math.floor((y - OY) / RES)
     if 0 <= i < W and 0 <= j < H:
         return i, j
     return None
 
 
-def c2w(i, j):
+def c2w(i: int, j: int) -> tuple[float, float]:
+    """将栅格索引 (i, j) 转换为对应的单元中心世界坐标 (x, y)。"""
     return OX + (i + 0.5) * RES, OY + (j + 0.5) * RES
 
 
-def integrate_scan(x, y, yaw):
-    """Bresenham-style ray integration with log-odds: free along the ray, occupied at the hit."""
+def integrate_scan(x: float, y: float, yaw: float) -> None:
+    """按固定步长射线采样与 Log-Odds 规则将当前 /scan 融入全局占据栅格。"""
     sc = STATE["scan"]
     lo, inc = sc.angle_min, sc.angle_increment
     rmax = sc.range_max
-    ci, cj = w2c(x, y)[0], w2c(x, y)[1]
+    origin = w2c(x, y)
+    if origin is None:
+        return
+    ci, cj = origin
     logodds[cj, ci] += LO_FREE
     for k, r in enumerate(sc.ranges):
         if not (0.10 < r < rmax - 0.02):
@@ -99,10 +104,12 @@ def integrate_scan(x, y, yaw):
         dx, dy = math.cos(a), math.sin(a)
         n = max(1, int(r / RES))
         for s in range(1, n):
-            ii, jj = int((x + dx * s * RES - OX) / RES), int((y + dy * s * RES - OY) / RES)
+            ii = math.floor((x + dx * s * RES - OX) / RES)
+            jj = math.floor((y + dy * s * RES - OY) / RES)
             if 0 <= ii < W and 0 <= jj < H:
                 logodds[jj, ii] += LO_FREE
-        ii, jj = int((x + dx * r - OX) / RES), int((y + dy * r - OY) / RES)
+        ii = math.floor((x + dx * r - OX) / RES)
+        jj = math.floor((y + dy * r - OY) / RES)
         if 0 <= ii < W and 0 <= jj < H:
             logodds[jj, ii] += LO_OCC
     np.clip(logodds, -LO_CLAMP, LO_CLAMP, out=logodds)
@@ -112,8 +119,8 @@ _neighbour8 = [(-1, -1, 1.414), (-1, 0, 1.0), (-1, 1, 1.414), (0, -1, 1.0),
                (0, 1, 1.0), (1, -1, 1.414), (1, 0, 1.0), (1, 1, 1.414)]
 
 
-def build_costmap():
-    """Multi-source BFS distance field -> inflated cost (lethal inside 0.15 m, soft out to 0.35 m)."""
+def build_costmap() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """基于多源 BFS 距离场构建膨胀代价图（0.15 m 内致死，0.35 m 内软代价）。"""
     occ = (logodds > 0.60)
     dist = np.full((H, W), 999, np.int16)
     dq = deque()
@@ -138,8 +145,13 @@ def build_costmap():
     return occ, dist, cost
 
 
-def astar(start, goal, dist, occ):
-    """8-neighbour A*; lethal inflated cells are blocked, unknown cells passable with extra cost."""
+def astar(
+    start: tuple[int, int] | None,
+    goal: tuple[int, int] | None,
+    dist: np.ndarray,
+    occ: np.ndarray,
+) -> list[tuple[int, int]] | None:
+    """8 邻域 A* 路径规划；屏蔽致死膨胀格，未知区域允许低优先级通行。"""
     if start is None or goal is None:
         return None
     sx, sy = start
@@ -188,7 +200,14 @@ def astar(start, goal, dist, occ):
     return None
 
 
-def pure_pursuit(path_w, x, y, yaw, dist_goal):
+def pure_pursuit(
+    path_w: list[tuple[float, float]],
+    x: float,
+    y: float,
+    yaw: float,
+    dist_goal: float,
+) -> tuple[float, float]:
+    """Pure Pursuit 路径跟踪控制器，输出线速度与角速度指令 (v, w)。"""
     if not path_w:
         return 0.0, 0.0
     idx = min(range(len(path_w)), key=lambda k: (path_w[k][0] - x) ** 2 + (path_w[k][1] - y) ** 2)
@@ -206,7 +225,8 @@ def pure_pursuit(path_w, x, y, yaw, dist_goal):
     return v, w
 
 
-def occupancy_msg(stamp):
+def occupancy_msg(stamp: Time) -> OccupancyGrid:
+    """将当前 logodds 栅格封装为 ROS2 OccupancyGrid 消息（-1 未知 / 0 空闲 / 100 占据）。"""
     m = OccupancyGrid()
     m.header.stamp = stamp
     m.header.frame_id = "map"
@@ -222,7 +242,8 @@ def occupancy_msg(stamp):
     return m
 
 
-def cost_msg(stamp, cost):
+def cost_msg(stamp: Time, cost: np.ndarray) -> OccupancyGrid:
+    """将膨胀代价数组封装为 ROS2 OccupancyGrid 消息。"""
     m = OccupancyGrid()
     m.header.stamp = stamp
     m.header.frame_id = "map"
@@ -235,7 +256,8 @@ def cost_msg(stamp, cost):
     return m
 
 
-def plan_msg(stamp, pts):
+def plan_msg(stamp: Time, pts: list[tuple[float, float]]) -> Path:
+    """将世界系路点序列封装为 ROS2 Path 消息。"""
     p = Path()
     p.header.stamp = stamp
     p.header.frame_id = "map"
@@ -311,7 +333,7 @@ while True:
         start = w2c(x, y)
         goalc = w2c(gx, gy)
         cells = astar(start, goalc, dist, occ)
-        if cells is None:                      # goal inside inflation: aim at its nearest free cell
+        if cells is None and goalc is not None:                      # goal inside inflation: aim at its nearest free cell
             best = None
             for dj in range(-8, 9):
                 for di in range(-8, 9):
@@ -381,7 +403,7 @@ stats = {"cmd_pub": CNT["cmd_pub"], "scan_recv": CNT["scan_recv"], "odom_recv": 
          "goals_done": goals_done, "coverage_pct": round(coverage, 1),
          "dist_all": [round(d, 2) if d < 1e8 else None for d in dist_all]}
 os.makedirs(OUT, exist_ok=True)
-with open(os.path.join(OUT, "nav_stats.json"), "w") as f:
+with open(os.path.join(OUT, "nav_stats.json"), "w", encoding="utf-8") as f:
     json.dump(stats, f, indent=2)
 print("[nav] STATS " + json.dumps(stats), flush=True)
 node.destroy_node()

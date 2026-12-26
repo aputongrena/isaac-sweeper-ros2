@@ -51,8 +51,11 @@ node.create_subscription(LaserScan, "/scan", on_scan, 10)
 node.create_subscription(Odometry, "/odom", on_odom, 10)
 
 
-def sector_min(scan, a0, a1):
+def sector_min(scan, a0: float, a1: float) -> float:
+    """计算激光扫描在角度区间 [a0, a1]（弧度）内的最小有效测距。"""
     inc, lo = scan.angle_increment, scan.angle_min
+    if inc == 0.0 or not scan.ranges:
+        return 9.9
     i0 = max(0, int((a0 - lo) / inc))
     i1 = min(len(scan.ranges) - 1, int((a1 - lo) / inc))
     if i1 <= i0:
@@ -135,7 +138,7 @@ stats = {"cmd_pub": CNT["cmd_pub"], "scan_recv": CNT["scan_recv"], "odom_recv": 
          "wall_s": round(wall, 2), "travelled_m": round(travelled, 3),
          "sim_t_end": round(STATE["sim_t"] or 0.0, 2)}
 os.makedirs(OUT, exist_ok=True)
-with open(os.path.join(OUT, "ctrl_stats.json"), "w") as f:
+with open(os.path.join(OUT, "ctrl_stats.json"), "w", encoding="utf-8") as f:
     json.dump(stats, f, indent=2)
 print("[ctrl] STATS " + json.dumps(stats), flush=True)
 node.destroy_node()
