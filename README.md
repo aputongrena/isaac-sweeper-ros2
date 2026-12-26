@@ -1,143 +1,310 @@
-# Isaac Sweeper ROS2 — PhysX differential-drive sweeper with a full ROS2 autonomy stack
+<div align="center">
 
-A low-cost floor-cleaning robot built **entirely inside NVIDIA Isaac Sim 6.2** (no URDF import, no ground-truth shortcuts) and driven by an **external ROS2 process** over real DDS. Two demos are included: a reactive closed-loop obstacle avoidance run, and a full **online occupancy mapping → A\* global planning → Pure Pursuit tracking** navigation mission.
+# Isaac Sweeper ROS2
 
-Both processes run on a stock Isaac Sim 6.2 / Isaac Lab environment that ships the ROS2 **humble** runtime as an extension — there is **no system-wide ROS2 installation**, everything is wired up from the bundled `isaacsim.ros2.core` bundle.
+**PhysX Differential-Drive Sweeper with a Full Cross-Process ROS2 Autonomy Stack**
 
-![ROS2 closed-loop avoidance](assets/demo_ros2_closed_loop.gif)
+[English](README.md) | [简体中文](README_CN.md)
 
-*Closed loop: `/cmd_vel` → PhysX differential wheels → `/scan` + `/odom` → external `rclpy` controller → `/cmd_vel`. 20 s, 8.44 m of true physical travel.*
+[![CI](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml/badge.svg)](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml)
+![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
+![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
+![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
+![Tests](https://img.shields.io/badge/pytest-54_passed_(offline)-2EA043)
+![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
-![Autonomous mapping + A\* navigation](assets/demo_nav_a_star.gif)
+</div>
 
-*Autonomy: the occupancy grid top-right is built **only** from `/scan`; the green line is a hand-written A\* plan published on `/plan`, tracked by Pure Pursuit. Three goals plus a return-to-dock leg, 30 s, 73 % of the room mapped, shot from a fixed overhead gimbal that never cuts.*
+A low-cost floor-cleaning robot built **entirely inside NVIDIA Isaac Sim 6.2** (no URDF import, no ground-truth shortcuts) and driven by an **external ROS2 process** over real FastDDS. Two complete stacks are included:
 
-![Vision perception (HomeLite-YOLO)](assets/demo_vision_perception.gif)
+1. **Reactive closed-loop obstacle avoidance (v2):** `/scan` + `/odom` → sector-based avoidance & sim-time stuck recovery → `/cmd_vel`.
+2. **Autonomous mapping & navigation (v3.2):** online 2D occupancy grid mapping → inflated distance-field costmap → hand-written 8-neighbour A\* → Pure Pursuit multi-waypoint navigation with dock return.
 
-*A separate perception render (weights and training code are not part of this repo).*
+Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundled ROS2 **Humble** runtime (`isaacsim.ros2.core`) — **no system-wide ROS2 installation and no `sudo` required**.
 
 ---
 
-## 1. What is actually simulated
+## Live Demos
 
-* **Real rigid-body physics.** The chassis is a `UsdPhysics` articulation: one base disc + two `RevoluteJoint` wheels driven by `DriveAPI("angular")` + a passive front caster ball. Motion is *never* animated — the robot only moves because PhysX integrates the wheel torques.
-* **Real differential drive.** `Twist` is decomposed as `v_l = v - w·L`, `v_r = v + w·L` (half-track `L = 0.155 m`), converted to wheel angular targets through the measured speed-drive gain.
-* **Real 2D LiDAR.** A 270° / 121-beam `/scan` (`sensor_msgs/LaserScan`, 3.5 m range) built by analytic ray casting against the room walls and the furniture AABBs. (`raycast_closest` returns no hits on this stage — see the challenges section.)
-* **Real ROS2 across processes.** Process A (Isaac Sim) and process B (`rclpy`) are *separate OS processes* talking over `ROS_DOMAIN_ID=77` / `rmw_fastrtps_cpp`. No shared memory, no in-process shortcuts.
+| Reactive Closed-Loop Avoidance (v2) | Autonomous Mapping + A\* Navigation (v3.2) |
+| :---: | :---: |
+| ![ROS2 closed-loop avoidance](assets/demo_ros2_closed_loop.gif) | ![Autonomous mapping and A* navigation](assets/demo_nav_a_star.gif) |
+| `/cmd_vel` → PhysX wheels → `/scan` + `/odom` → external `rclpy` → `/cmd_vel`. **20.00 s, 8.44 m** real physical travel, 3 close-range avoidances. | Occupancy grid built **solely** from `/scan`; green path is hand-written A\* tracked by Pure Pursuit. **30.00 s, 13.92 m, 73.1 % mapped, 4/4 goals**. |
 
-## 2. Architecture
+![Vision perception (HomeLite-YOLO)](assets/demo_vision_perception.gif)
+
+*Separate vision perception render (HomeLite-YOLO weights and training scripts are intentionally excluded from this repository).*
+
+---
+
+## Key Highlights
+
+- **Real Rigid-Body Physics:** `UsdPhysics` articulation with a cylindrical base, two velocity-driven `RevoluteJoint` wheels (`DriveAPI("angular")`), and a low-friction passive front caster. No pose animation.
+- **True Cross-Process DDS:** Isaac Sim (Process A) and the autonomy node (Process B) run as **separate OS processes** communicating via `ROS_DOMAIN_ID=77` / `rmw_fastrtps_cpp`.
+- **Zero Ground-Truth Navigation:** Process B consumes only `/scan` and `/odom` to build the occupancy grid, inflate obstacles, plan paths with hand-written A\*, and track waypoints with Pure Pursuit.
+- **Simulation-Time Discipline:** Every `/scan`, `/odom`, and `/tf` header stamp uses simulation time (`frame / fps`), preventing false timeouts under ~0.1× real-time offscreen rendering.
+- **Fixed-Azimuth Overhead Gimbal (v3.2):** Third-person camera sits south of the robot at fixed world azimuth with EMA smoothing (`α = 0.06`), eliminating yaw-induced cuts and wall clipping.
+- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (54 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
+
+---
+
+## System Architecture & ROS2 Data Flow
 
 ```mermaid
 flowchart LR
-    subgraph A["Process A — Isaac Sim 6.2 (headless)"]
-        PH["PhysX articulation<br/>base + 2 diff wheels + caster"]
-        SC["analytic 2D LiDAR<br/>270° / 121 beams"]
-        OD["odometry<br/>sim-time stamped"]
-        CAM["ray-traced camera<br/>1280x720 @30 fps"]
+    subgraph A["Process A: Isaac Sim 6.2 (Headless)"]
+        PH["PhysX Articulation (Base + 2 Wheels + Caster)"]
+        SC["Analytic 2D LiDAR (270 deg, 121 beams, 3.5 m)"]
+        OD["PhysX Odometry (Sim-Time Stamp)"]
+        CAM["Ray-Traced Camera + HUD (1280x720, 30 fps)"]
     end
-    subgraph DDS["ROS2 humble over FastDDS — ROS_DOMAIN_ID 77"]
-        T1["/scan"]
-        T2["/odom"]
-        T3["/tf"]
-        T4["/cmd_vel"]
+
+    subgraph DDS["ROS2 Humble over FastDDS (ROS_DOMAIN_ID=77)"]
+        T1["/scan (LaserScan)"]
+        T2["/odom (Odometry)"]
+        T3["/tf (odom -> base_link)"]
+        T4["/cmd_vel (Twist)"]
         T5["/plan, /map, /inflated, /nav_status"]
     end
-    subgraph B["Process B — external rclpy node"]
-        AV["reactive avoidance<br/>(v1/v2 controller)"]
-        MP["online occupancy grid<br/>log-odds + Bresenham"]
-        AS["hand-written A*<br/>8-neighbour, soft cost"]
-        PP["Pure Pursuit<br/>tracking + goal sequencer"]
+
+    subgraph B["Process B: External rclpy Node"]
+        AV["Reactive Avoidance (v2: ros_avoid_controller.py)"]
+        MP["Online Occupancy Grid (Log-Odds + Ray March)"]
+        CM["Multi-Source BFS Costmap (Lethal / Soft Inflation)"]
+        AS["Hand-Written 8-Neighbour A* Planner"]
+        PP["Pure Pursuit + 4-Goal Sequencer"]
     end
-    PH --> SC --> T1 --> AV
-    PH --> OD --> T2 --> AV
-    OD --> T2 --> MP
-    T1 --> MP --> AS --> T5 --> CAM
-    AS --> PP --> T4 --> PH
-    AV --> T4
+
+    PH --> SC --> T1
+    PH --> OD --> T2
+    OD --> T3
+    T1 --> AV --> T4
+    T2 --> AV
+    T1 --> MP
+    T2 --> MP
+    MP --> CM --> AS --> PP --> T4
+    T4 --> PH
+    MP --> T5
+    CM --> T5
+    AS --> T5
+    PP --> T5
+    T5 --> CAM
 ```
 
-* `src/ros_nav_sim.py` — process A for the navigation demo (900 frames = 30 s @ 30 fps). Subscribes `/cmd_vel`, publishes `/scan`, `/odom`, `/tf`, and subscribes `/plan` / `/map` / `/inflated` / `/nav_status` purely for the on-screen RViz-style overlay. The third-person camera is a **fixed-azimuth overhead gimbal**: it always sits 2.6 m south of the robot at 2.85 m height and never follows the robot's yaw, with an EMA filter (α = 0.06) on both the camera position and the look-at point, so there is no shot-to-shot cut and no wall clipping.
-* `src/nav_planner_node.py` — process B for the navigation demo. **Reads no ground-truth map**: occupancy grid (0.05 m/cell), multi-source BFS distance field for inflation (lethal 0.15 m / soft cost out to 0.35 m), 8-neighbour A\* (unknown cells passable with an extra cost), Pure Pursuit at 0.45 m look-ahead, four waypoints (three goals + dock return), `/plan` replanned every 0.5 s of **simulated** time or immediately when the current path is invalidated by a new obstacle.
-* `src/ros_sweeper_sim.py`, `src/ros_avoid_controller.py` — the v1/v2 reactive closed-loop pair used for the first demo.
-* `src/ros2_preload.py` — the loader that makes the bundled ROS2 humble runtime usable inside Kit (see challenge #1).
+| Topic | Message Type | Direction | Queue Depth | Purpose |
+|---|---|---|:---:|---|
+| `/scan` | `sensor_msgs/LaserScan` | A → B | 10 | 270° / 121-beam 2D range measurements (3.5 m max) |
+| `/odom` | `nav_msgs/Odometry` | A → B | 10 | PhysX pose with simulation-time header stamp |
+| `/tf` | `tf2_msgs/TFMessage` | A → broadcast | 10 | `odom -> base_link` transform |
+| `/cmd_vel` | `geometry_msgs/Twist` | B → A | 10 | Linear `v` and angular `w` velocity commands |
+| `/plan` | `nav_msgs/Path` | B → A (HUD) | 10 | A\* global path published on each replan |
+| `/map` | `nav_msgs/OccupancyGrid` | B → A (HUD) | 10 | Online map (`-1` unknown, `0` free, `100` occupied) |
+| `/inflated` | `nav_msgs/OccupancyGrid` | B → A (HUD) | 10 | Inflated costmap (`0`–`100`) |
+| `/nav_status` | `std_msgs/String` (JSON) | B → A (HUD) | 1 | Per-tick goal progress, true distance, coverage, latency |
 
-## 3. Measured results
+---
 
-| Metric | Closed-loop demo (v2) | Navigation demo (v3) |
+## Core Technical Breakdown
+
+### 1. PhysX Differential-Drive Dynamics
+- The sweeper chassis is constructed procedurally in USD (`src/ros_nav_sim.py`, `src/ros_sweeper_sim.py`): base rigid body (`1.10 kg`, radius `0.17 m`), two wheel rigid bodies (`0.09 kg` each, radius `0.032 m`, half-track `L = 0.155 m`), `Y`-axis `RevoluteJoint`s with `DriveAPI("angular")` (`stiffness = 0`, `damping = 900`, `maxForce = 60`), and a low-friction passive caster (`μ_s = 0.05`, `μ_d = 0.04`).
+- Differential-drive inverse kinematics converts `Twist(v, w)` into left/right wheel linear speeds:
+
+  $$v_l = v - w \cdot L, \qquad v_r = v + w \cdot L, \qquad \omega_{\text{target}} = \mathrm{deg}\!\left(\frac{v_{\text{wheel}}}{r_{\text{wheel}}} \cdot G_w\right)$$
+
+- On this Isaac Sim build, the PhysX velocity drive settles below commanded speed (source comment notes `8.75°/frame` measured vs `16.8°/frame` commanded with clean wheel-ground contact, no slip). An empirical gain `W_GAIN = 2.05` compensates for this damping deficit.
+
+### 2. Cross-Process ROS2 Bridge
+- Uses the bundled `isaacsim.ros2.core` Humble runtime (`rmw_fastrtps_cpp`, `ROS_DOMAIN_ID=77`).
+- Before enabling `isaacsim.ros2.bridge`, `src/ros2_preload.py` preloads all bundled `.so` files by absolute path with `ctypes.RTLD_GLOBAL` (up to 8 dependency-resolution passes; **344 / 348** `.so` loaded). This bypasses both bare `dlopen` lookup issues inside Kit and the internal `liblibrosidl_runtime_c.so` path-concatenation bug.
+- Process A publishes `/scan`, `/odom`, and `/tf` stamped with `frame / fps` (simulation time). Process B drives all planning and timeout logic exclusively from `/odom` stamps.
+
+### 3. Real-Time 2D Occupancy Grid Mapping
+- Grid covers an `8 m × 8 m` room (`[-4.0, 4.0) m`) at `0.05 m/cell` (`160 × 160` `float32` log-odds array).
+- Analytic 2D ray casting (`laser_scan_analytic`) intersects 121 rays against the four walls and furniture AABBs (used because PhysX `raycast_closest` returned `hit=False` on this stage).
+- Each new simulation timestamp updates the grid with fixed-step ray marching (`LO_FREE = -0.45` along the ray, `LO_OCC = +0.90` at hits, clamped to `[-2.4, 2.4]`). *(Note: upgrading fixed-step marching to exact integer Bresenham and aligning occupancy thresholds are tracked in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).)*
+- Multi-source 8-connected BFS computes a distance field from occupied cells (`logodds > 0.60`), marking `dist <= 3` cells (`0.15 m`) as lethal (`cost = 100`) and decaying linearly across `(3, 7]` cells (`0.15 m`–`0.35 m`).
+
+### 4. Hand-Written A\* Navigation & Replanning
+- **8-neighbour A\*** uses Euclidean heuristic `math.hypot`, blocks lethal inflated cells and occupied cells, adds soft inflation penalty inside `R_SOFT`, and keeps unknown cells passable with an extra cost (`+0.55`) so the robot can explore uncharted corridors.
+- **Fallback:** if the goal cell falls inside inflation or has no direct path, the planner searches a `17 × 17` cell window around the goal for the nearest safe cell (`dist > R_LETHAL`) and replans.
+- **Replanning triggers:** every `REPLAN_DT = 0.50 s` of simulation time, when no valid path exists, or immediately when a newly detected lethal obstacle intrudes into the checked waypoint segment.
+- **Pure Pursuit tracking:** picks the first waypoint beyond `LOOKAHEAD = 0.45 m`, computes heading error `α`, slows down on sharp turns and near the goal, and executes the 4-goal sequence `G1 → G2 → G3 → DOCK` (`GOAL_TOL = 0.28 m`, without skipping or zeroing displayed distances).
+
+---
+
+## Measured Results
+
+All numbers below come directly from the recorded runs in [`docs/ros2_closed_loop_report.md`](docs/ros2_closed_loop_report.md) and [`docs/nav_v3_report.md`](docs/nav_v3_report.md) (and baseline notes from the original `README.md`).
+
+| Metric | Reactive Closed-Loop (v2) | Autonomous Nav + A\* (v3.2) |
 |---|---|---|
-| Simulation length | 600 frames / 20.00 s | 900 frames / 30.00 s |
+| Simulation duration | 600 frames / 20.00 s @ 30 fps | 900 frames / 30.00 s @ 30 fps |
+| Execution wall clock (Sim / Ctrl or Nav) | 184.35 s / 187.49 s | 240.47 s / 243.29 s |
 | Drive mode | `PHYSX_DIFF_DRIVE` | `PHYSX_DIFF_DRIVE` |
-| Distance travelled (in-sim / `/odom`) | 8.44 m / 8.44 m | 13.92 m / 13.92 m |
-| `/scan` published → received | 600 → 599 | 900 → 899 |
-| `/odom` published → received | 600 → 599 | 900 → 899 |
-| `/cmd_vel` published → received | 1485 → 300 (last-value sampling) | 3639 → 169 (last-value sampling) |
+| Travelled distance (in-sim / `/odom`) | 8.439 m / 8.439 m | 13.916 m / 13.92 m |
+| `/scan` published → received | 600 → 599 (3.25 → 3.19 Hz) | 900 → 899 |
+| `/odom` published → received | 600 → 599 (3.25 → 3.19 Hz) | 900 → 899 |
+| `/cmd_vel` published → received | 1485 → 300 (7.92 → 1.63 Hz) | 3639 → 169 |
+| `/plan` / `/map` published | — | 53 / 180 |
+| `/tf` broadcast (no local subscriber) | 600 (3.25 Hz) | 900 |
 | Close-range avoidance events | 3 (0.45 m → 0.49 m → 0.38 m) | 4 (0.45 m → 0.57 m → 0.51 m → 0.58 m) |
-| Mapping coverage (known cells) | — | 73.1 % |
-| A\* replans / plan latency | — | 53 / ~3 ms (peak 25 ms on the first frame) |
-| Goals reached (< 0.28 m, no skipping) | — | 4 / 4 (G1 → G2 → G3 → DOCK), arrival errors 0.27 / 0.27 / 0.27 / 0.11 m |
-| Video | 1280×720, 30 fps, 5.86 Mbps | 1280×720, 30 fps, 5.91 Mbps |
+| Mapping coverage (known cells) | — | **73.1 %** |
+| A\* replans / latency | — | 53 / ~3 ms typical (25 ms peak on frame 1) |
+| Goals reached (`< 0.28 m`) | — | **4 / 4** (`G1 → G2 → G3 → DOCK`) |
+| Arrival distances (m) | — | `[0.27, 0.27, 0.27, 0.11]` |
+| Final pose `(x, y, yaw)` | `(-3.464, -1.396, 32.56°)` | `(0.517, -1.674, 17.75°)` |
+| Recorded MP4 specs | 1280×720, 30 fps, 5.86 Mbps | 1280×720, 30 fps, 5.91 Mbps |
 
-> The two `/scan` / `/odom` columns prove the topics really cross the process boundary; the last-value `/cmd_vel` sampling is expected — process A takes one `Twist` per physics step.
+> **Why is `/cmd_vel` received lower than published?** Process A samples the latest `Twist` per physics step (`~3 Hz` wall-clock rate under ray-traced offscreen rendering). In the original v3.2 recording, `spin_once(timeout_sec=0.0)` also ran only one ready callback per frame across 5 subscriptions; this has now been fixed with bounded callback draining (`drain_callbacks`, `P0-03`) and velocity safety clamping (`sanitize_cmd_vel`, `P0-05`).  
+> **v1 baseline note:** before the simulation-clock and drive-gain fixes, the wall-clock timeout triggered phantom reversals in open space, travelling only `1.69 m` in 20 s.
 
-## 4. Engineering challenges & fixes
+### v3.2 Close-Range Avoidance Events (`/scan` front < 0.60 m)
 
-These are the four things that actually blocked the project, and how each was solved. They are the interesting part, not the rendering.
+| Sim Time | Position `(x, y)` | Front Range | Scene | Behaviour |
+|---|---|---|---|---|
+| `t ≈ 5.0 s` | `(+0.22, +0.48)` | `0.45 m` | SW corner of coffee table | Newly mapped edge intrudes on A\* front → immediate replan around corner |
+| `t ≈ 9.0 s` | `(+1.37, +1.56)` | `0.57 m` | 1.25 m gap between table & chair (G1) | Obstacles on both sides within 0.6 m → Pure Pursuit threads through |
+| `t ≈ 13.0 s` | `(-0.50, +2.17)` | `0.51 m` | Corridor north of table / sofa front | Tracks straight A\* segment with minor heading corrections |
+| `t ≈ 16.0 s` | `(-1.66, +2.10)` | `0.58 m` | NW corner of table (heading to G3) | Table blocks line → replan and detour along west side |
 
-1. **Bundled ROS2 cannot be `dlopen`-ed by name.** The Kit process ignores `LD_LIBRARY_PATH` for bare library names, and `isaacsim.ros2.bridge` additionally has a path-concatenation defect: it resolves `.../isaacsim.ros2.core/humble/` + `lib` + `librosidl_runtime_c.so`, i.e. it looks for a file literally named `liblibrosidl_runtime_c.so`, which does not exist.
-   *Fix:* before `set_extension_enabled("isaacsim.ros2.bridge", True)`, preload every bundled `.so` by **absolute path** with `ctypes.CDLL(path, mode=os.RTLD_GLOBAL)` (344/348 loaded, the rest are intentionally incompatible), so the later fallback lookup always hits an already-mapped symbol. See `src/ros2_preload.py`.
+---
 
-2. **Simulation clock vs wall clock.** Headless off-screen rendering runs at ~0.1× real time (one 30 fps frame ≈ 0.3 s of wall clock). A controller that decides "I have not moved for 2.5 s, I must be stuck" on `time.time()` therefore fires **in the middle of an empty 3.5 m corridor** and commands `v = -0.20 m/s` recovery reversals — the robot jitters two steps forward, one step back, and covers 1.69 m in 20 s.
-   *Fix:* every timestamp in `/scan`, `/odom`, `/tf` is the **simulation** time (`frame / 30`), all controller timeouts are expressed in that time base (stuck = 90 frames = 3.0 s *and* `/scan` min range < 0.55 m, so open space can never trigger it), and wall clock is used only for process liveness.
+## Repository Structure
 
-3. **PhysX speed drive reaches only ~49 % of the commanded wheel speed.** Measured 8.75°/frame against 16.8°/frame commanded, while wheel rotation and body displacement stay in exact agreement (no slip) — so it is a drive-gain property of this build, not friction.
-   *Fix:* calibrate a constant gain (`W_GAIN = 2.05`) in the wheel target speed conversion; a 0.55 m/s command then produces ≈0.42 m/s of real motion, and the 20 s run went from 1.69 m to 8.44 m.
-
-4. **`psutil` version lock in the Kit environment.** The Isaac Sim/Isaac Lab Python 3.12 environment installs a `psutil` build that breaks the extension manager's process probes.
-   *Fix:* pin `psutil==5.9.8` inside the environment (no `sudo`, no driver changes).
-
-Three smaller ones worth knowing: a **status-queueing lag** made the HUD show `dist 0.60 m` while the robot was already 0.08 m from the goal (fix: `/nav_status` publishes every simulation frame with queue depth 1, and the displayed distance is never forced to 0); `UsdPhysics.Scene` must exist or PhysX never steps (the robot silently stands still), and `UsdGeom.XformCache` must **not** be reused across frames if you want live poses — a cached cache returns the opening pose forever and makes odometry look frozen at 0.
-
-## 5. Repository layout
-
-```
-.
-├── assets/                     # palette-optimised GIFs used by this README
+```text
+isaac-sweeper-ros2/
+├── .github/workflows/
+│   └── ci.yml                       # Offline CI (Ubuntu + Python 3.12: py_compile, bash -n, pytest)
+├── assets/
+│   ├── demo_nav_a_star.gif          # v3.2 autonomous mapping & A* demo (600x338, 108 frames)
+│   ├── demo_ros2_closed_loop.gif    # v2 reactive avoidance demo (600x338, 99 frames)
+│   └── demo_vision_perception.gif   # Separate perception render (600x338, 99 frames)
 ├── docs/
-│   ├── ros2_closed_loop_report.md
-│   └── nav_v3_report.md
+│   ├── CODE_REVIEW.md               # Deep repository audit (P0/P1/P2 findings & patches)
+│   ├── nav_v3_report.md             # v3.2 measured acceptance report (Chinese)
+│   └── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
 ├── src/
-│   ├── ros2_preload.py         # RTLD_GLOBAL preload of the bundled ROS2 humble libs
-│   ├── ros_sweeper_sim.py      # process A (reactive demo)
-│   ├── ros_avoid_controller.py # process B (reactive demo)
-│   ├── ros_nav_sim.py          # process A (navigation demo)
-│   ├── nav_planner_node.py     # process B (mapping + A* + Pure Pursuit)
-│   ├── run_all_closed_loop.sh
-│   ├── run_all_nav_v3.sh
-│   ├── report_gen_v2.py
-│   └── report_gen_nav_v3.py
-├── LICENSE
-└── README.md
+│   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
+│   ├── ros2_preload.py              # RTLD_GLOBAL preload of bundled ROS2 Humble .so libs
+│   ├── ros_nav_sim.py               # Process A (v3.2): PhysX + LiDAR + fixed gimbal HUD
+│   ├── nav_planner_node.py          # Process B (v3.2): mapping + BFS costmap + A* + Pure Pursuit
+│   ├── ros_sweeper_sim.py           # Process A (v2): PhysX + LiDAR + chase-cam HUD
+│   ├── ros_avoid_controller.py      # Process B (v2): reactive avoidance + sim-time recovery
+│   ├── run_all_nav_v3.sh            # Orchestrator script for v3.2 (fixed src/ paths)
+│   ├── run_all_closed_loop.sh       # Orchestrator script for v2 (fixed src/ paths)
+│   ├── report_gen_nav_v3.py         # Markdown report generator for v3.2
+│   └── report_gen_v2.py             # Markdown report generator for v2
+├── tests/
+│   ├── _loader.py                   # Offline AST loader (no Isaac Sim / ROS2 required)
+│   ├── test_nav_planner.py          # Grid, Log-Odds, costmap, A*, fallback, Pure Pursuit tests
+│   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
+├── LICENSE                          # MIT License
+├── README.md                        # English documentation (this file)
+└── README_CN.md                     # Complete Chinese documentation
 ```
 
-## 6. Running it
+---
 
-Requirements: Isaac Sim 6.2 (Isaac Lab 3.0 python 3.12 env), a CUDA GPU, `ffmpeg` for the encode step.
+## Core Configuration Parameters
+
+| Parameter | Default | File | Physical Meaning |
+|---|---|---|---|
+| `ROOM` / `HALF` | `8.0` / `4.0` m | `src/ros_nav_sim.py` | Square room span and half-width (`[-4, 4) m`) |
+| `BODY_R` / `WHEEL_R` | `0.17` / `0.032` m | `src/ros_nav_sim.py` | Chassis collider radius and drive wheel radius |
+| `TRACK` | `0.155` m | `src/ros_nav_sim.py` | Half wheel track (distance from chassis center to wheel) |
+| `W_GAIN` | `2.05` | `src/ros_nav_sim.py` | Empirical gain compensating PhysX velocity drive deficit |
+| `START` | `(-1.55, -1.20, 90°)` / `(-1.55, 1.30, 0°)` | `ros_nav_sim.py` / `ros_sweeper_sim.py` | Initial spawn pose `(x, y, yaw)` |
+| `N_RAYS` / `FOV` / `RANGE_MAX` | `121` / `270°` / `3.5` m | `src/ros_nav_sim.py` | Analytic 2D LiDAR beam count, field of view, max range |
+| `CAM_Z` / `CAM_DY` / `CAM_ALPHA` | `2.85` m / `-2.6` m / `0.06` | `src/ros_nav_sim.py` | Fixed south overhead gimbal height, offset, EMA smoothing |
+| `RES` / `W × H` / `OX, OY` | `0.05` m / `160 × 160` / `-4.0, -4.0` m | `src/nav_planner_node.py` | Occupancy grid resolution, dimensions, and world origin |
+| `LO_OCC` / `LO_FREE` / `LO_CLAMP` | `0.90` / `-0.45` / `2.4` | `src/nav_planner_node.py` | Log-Odds increments for hit/free and saturation bound |
+| `R_LETHAL` / `R_SOFT` | `3` (`0.15` m) / `7` (`0.35` m) | `src/nav_planner_node.py` | BFS inflation radii for lethal and soft-cost bands |
+| `GOALS` | `[(1.50,1.35), (-1.40,2.30), (-2.30,0.40), (0.60,-1.60)]` | `src/nav_planner_node.py` | Waypoints `G1 → G2 → G3 → DOCK` |
+| `V_MAX` / `V_MIN` / `W_MAX` | `0.70` / `0.20` m/s, `1.10` rad/s | `src/nav_planner_node.py` | Navigation linear/angular velocity bounds |
+| `LOOKAHEAD` / `GOAL_TOL` / `REPLAN_DT` | `0.45` m / `0.28` m / `0.50` s | `src/nav_planner_node.py` | Pure Pursuit look-ahead, arrival threshold, sim-time replan period |
+| `TURN_IN_PLACE_RAD` | `1.2` rad (~68.8°) | `src/nav_planner_node.py` | In-place turn threshold when heading error is large (`P0-08`) |
+| `MAX_CMD_V` / `MAX_CMD_W` / `MAX_SPIN_EVENTS` | `0.80` m/s / `1.50` rad/s / `64` | `ros_nav_sim.py` / `ros_sweeper_sim.py` | Sim-side `/cmd_vel` safety clamp and per-frame callback drain limit |
+| `V_MAX` / `W_MAX` / `HIST_MAXLEN` (v2) | `0.55` m/s / `1.05` rad/s / `256` | `src/ros_avoid_controller.py` | Reactive controller speed limits and 30 Hz sim-history capacity |
+| `WAIT_FIRST_ODOM_S` | `180.0` s | `nav_planner_node.py` / `ros_avoid_controller.py` | Startup timeout waiting for the first `/odom` message (`P0-06`) |
+| `ROS_DOMAIN_ID` | `77` | All nodes & scripts | FastDDS domain separating cross-process traffic |
+
+---
+
+## Requirements & Quick Start
+
+### Dependencies
+- **Simulation runtime:** NVIDIA Isaac Sim 6.2 (with Isaac Lab 3.0 Python 3.12 env and bundled `isaacsim.ros2.core` Humble runtime), CUDA-capable GPU, `ffmpeg` / `ffprobe` for MP4 encoding, and `psutil==5.9.8` pinned in the Isaac Lab environment.
+- **Offline tests only:** Python 3.10+ with `numpy` and `pytest` (verified locally on Python 3.13.9, `numpy 2.3.5`, `pytest 8.4.2`).
+
+### 1. Run Offline Unit Tests (No GPU / Isaac Sim / ROS2 Needed)
 
 ```bash
-# point these at your own installation (no personal paths are hard-coded)
-export ISAACSIM_ROS2_CORE=/path/to/isaacsim/exts/isaacsim.ros2.core
-export ROS2_PRELOAD_DIR=/path/to/ros2_preload          # dir containing ros2_preload.py + ros2_env.sh
-export ISAACLAB_PYTHON=/path/to/envs/isaaclab/bin/python
-export ROS_DOMAIN_ID=77
-
-bash src/run_all_nav_v3.sh      # 900 frames, background, auto-picks a free GPU
+python -m pytest -v tests/
 ```
 
-The scripts pick the freest GPU (`memory.used < 4 GB`, `util < 20 %`), run headless with `setsid nohup`, then encode the PNG sequence with `ffmpeg` and write a Markdown report.
+All 54 tests extract and execute the real pure-algorithm functions from `src/` via AST loading without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-## 7. 中文要点
+### 2. Run the Full Simulation Stack
 
-* **真物理 + 真 ROS2**：Isaac Sim 6.2 里的 PhysX 差速轮扫地机，与一个**独立进程**的 `rclpy` 节点通过 FastDDS 跨进程通信，`/scan`、`/odom`、`/tf`、`/cmd_vel` 全部真实收发，不是动画。
-* **两级自主性**：先做反应式近距避障（20 s 走 8.44 m，3 次真实近距绕障），再升级为**在线占据栅格建图（Log-Odds + Bresenham）→ 膨胀代价层 → 手写 8 邻域 A\* → Pure Pursuit 跟踪 → 三目标点导航**，全程不读任何真值地图。
-* **四个硬核坑**：内置 ROS2 需要 `RTLD_GLOBAL` 预加载才能绕过 `liblibrosidl_runtime_c.so` 拼接缺陷；仿真时钟与墙钟错配会让控制器在大空地里误判卡死；PhysX 速度驱动只有指令的约 49%，需要增益标定；`psutil==5.9.8` 依赖锁。
-* 视频与报告都在 `assets/`、`docs/` 下；HomeLite-YOLO 的权重与训练源码**不包含**在本仓库中。
+Copy [`src/ros2_env.sh.example`](src/ros2_env.sh.example) to `src/ros2_env.sh` and fill in your local Isaac Sim / Isaac Lab paths (do not commit your local `src/ros2_env.sh`), then use the one-command orchestrator:
+
+```bash
+cp src/ros2_env.sh.example src/ros2_env.sh
+# edit src/ros2_env.sh with your own ISAACSIM_ROS2_CORE and ISAACLAB_PYTHON paths
+
+bash src/run_all_nav_v3.sh        # v3.2 autonomous mapping + A* (900 frames, auto-picks free GPU)
+# or: bash src/run_all_closed_loop.sh  # v2 reactive closed-loop avoidance (600 frames)
+```
+
+Or launch both processes manually in separate terminals:
+
+```bash
+source src/ros2_env.sh
+
+# Terminal 1 — Process A: Isaac Sim headless physics + LiDAR + HUD renderer
+CUDA_VISIBLE_DEVICES=0 "$ISAACLAB_PYTHON" src/ros_nav_sim.py --out ./out --frames 900 --fps 30
+
+# Terminal 2 — Process B: External ROS2 mapping + A* + Pure Pursuit node
+"$ISAACLAB_PYTHON" src/nav_planner_node.py ./out
+
+# Optional — encode frames into 30 fps MP4
+ffmpeg -y -framerate 30 -i out/frames_main/%06d.png \
+  -c:v libx264 -preset medium -pix_fmt yuv420p -b:v 6M \
+  out/sweeper_ros2_nav_v3_30fps.mp4
+```
+
+For the reactive closed-loop avoidance demo (v2), swap `src/ros_nav_sim.py` / `src/nav_planner_node.py` for `src/ros_sweeper_sim.py` (`--frames 600`) / `src/ros_avoid_controller.py`.
+
+---
+
+## Troubleshooting & Engineering Lessons
+
+1. **Bundled ROS2 fails `dlopen` (`liblibrosidl_runtime_c.so` not found):** Kit ignores `LD_LIBRARY_PATH` for bare library names, and `isaacsim.ros2.bridge`'s fallback concatenates `.../humble/lib` + `librosidl_runtime_c.so` without a slash. *Fix:* call `preload_bundled_ros2("humble")` with `ctypes.RTLD_GLOBAL` **after** `SimulationApp()` and **before** enabling `isaacsim.ros2.bridge` (see `src/ros2_preload.py`).
+2. **Offscreen rendering runs at ~0.1× real time (phantom stuck reversals):** A wall-clock timeout fires in open corridors while the robot has barely moved. *Fix:* stamp every message with `frame / fps` simulation time and express all controller timeouts in simulation seconds.
+3. **PhysX velocity drive lags commanded speed (~49 % comment / ~52 % ratio):** Check wheel-ground contact first; here wheel rotation and body travel agree (no slip), so `W_GAIN = 2.05` compensates cleanly.
+4. **Silent frozen robot or frozen odometry:** Ensure a `UsdPhysics.Scene` prim exists (without it PhysX never steps), and create a **fresh** `UsdGeom.XformCache` per frame instead of caching one before stepping.
+5. **PhysX `raycast_closest` returns no hits on this stage:** Analytic 2D ray casting (`laser_scan_analytic`) provides deterministic `sensor_msgs/LaserScan` measurements against walls and furniture AABBs.
+6. **Stale goal distance on HUD:** Publishing `/nav_status` behind 25 KB `/map` messages introduces queueing lag. *Fix:* publish `/nav_status` every tick with queue depth `1` and always report the true Euclidean distance.
+7. **`psutil` crashes Kit extension manager probes:** Pin `psutil==5.9.8` inside the Isaac Lab Python 3.12 environment (no `sudo` required).
+8. **Missing `DejaVuSans-Bold.ttf` on headless Linux:** `ros_nav_sim.py` / `ros_sweeper_sim.py` load `/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`; install `fonts-dejavu-core` if HUD rendering raises `OSError` (fallback tracking: `P1-17` in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)).
+9. **No DDS discovery between processes:** Verify both processes share the exact same `ROS_DOMAIN_ID` and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`, and confirm `ISAACSIM_ROS2_CORE` points to the bundled `isaacsim.ros2.core` directory.
+
+---
+
+## Roadmap
+
+Tracked against [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md):
+
+- [x] **Phase 1 — Reliability & Out-of-Box Fixes (completed except `try/finally` shutdown wrapper):** Fixed `run_all_*.sh` paths and added `src/ros2_env.sh.example` (`P0-01`); added `deque(maxlen=256)` + `reversed(hist)` + `30 s` wall-clock cap (`P0-02`); validated/clamped `/cmd_vel` against `NaN`/`Inf` (`P0-05`); added first-`/odom` timeout (`P0-06`).
+- [x] **Phase 2a — Control & Escape Safety (completed):** Bounded DDS callback draining (`P0-03`), start/goal lethal-zone escape fallback (`P0-07`), and in-place Pure Pursuit turn-around for `|α| > 1.2 rad` (`P0-08`).
+- [ ] **Phase 2b — Mapping & Planning Quality:** Unify occupancy thresholds; implement true integer Bresenham ray tracing and Euclidean costmap inflation; disallow A\* diagonal corner-cutting; check obstacles ahead of current pose (`plan_pts[idx:idx+12]`).
+- [ ] **Phase 3 — Engineering & ROS2 Standardization:** Add `try/finally` shutdown cleanup and `if __name__ == "__main__":` guards; extract shared `sim_common.py` and YAML configuration; adopt `TRANSIENT_LOCAL` QoS for `/map` and publish static `map -> odom` TF.
+
+---
+
+## License & Acknowledgements
+
+- Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 isaac-sweeper-ros2 contributors`).
+- Built with NVIDIA Isaac Sim 6.2, Isaac Lab, PhysX, FastDDS, and ROS2 Humble (`isaacsim.ros2.core`).
+- The perception preview GIF (`assets/demo_vision_perception.gif`) is shown for reference only; model weights and training code are not included in this repository.
