@@ -15,7 +15,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from benchmark_planners import _step_diff_drive, run_benchmark  # noqa: E402
+from benchmark_planners import _step_diff_drive, run_benchmark, run_benchmark_with_traces  # noqa: E402
+from benchmark_viewer import export_html_viewer  # noqa: E402
 from dwa_local_planner import Costmap2D, DWAConfig, DWALocalPlanner  # noqa: E402
 
 
@@ -570,3 +571,30 @@ class TestExtremeBoundaryAndConfigValidation:
         else:
             assert (v, w) == (0.0, 0.0)
             assert planner.last_status == "EMERGENCY_STOP"
+
+
+class TestInteractiveViewerExport:
+    """第 2 轮深化：离线交互式 HTML 回放器导出、无外链与无障碍/响应式结构测试。"""
+
+    def test_export_html_viewer_self_contained_and_accessible(self, tmp_path: pathlib.Path) -> None:
+        results, summaries, payload = run_benchmark_with_traces()
+        assert len(results) == 12
+        assert len(summaries) == 2
+        assert len(payload["scenarios"]) == 6
+
+        out_file = export_html_viewer(payload, tmp_path / "viewer.html")
+        html = out_file.read_text(encoding="utf-8")
+        # 必须为离线单文件，无任何外部 http/https CDN 引用
+        assert "http://" not in html and "https://" not in html
+        # 响应式 viewport 与无障碍语义必备项
+        assert 'name="viewport"' in html
+        assert "@media (max-width: 860px)" in html
+        assert "prefers-reduced-motion" in html
+        assert 'aria-live="polite"' in html
+        assert 'role="dialog"' in html
+        assert "skip-link" in html
+        assert "btn-theme" in html
+        assert "scrubber" in html
+        # 内嵌 JSON 应完整包含全部 6 个场景
+        for sc in payload["scenarios"]:
+            assert sc["name"] in html

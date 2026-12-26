@@ -10,6 +10,7 @@ src/dwa_local_planner.py 中的 DWALocalPlanner 进行公平对比。
 
 from __future__ import annotations
 
+import argparse
 import ast
 from dataclasses import dataclass
 import math
@@ -314,8 +315,13 @@ def run_scenario(
     planner_name: str,
     planner: Any,
     scenario: BenchmarkScenario,
-) -> ScenarioResult:
-    """运行单个规划器在单个场景中的完整离线闭环仿真并采集指标。"""
+    *,
+    record_trace: bool = False,
+) -> ScenarioResult | tuple[ScenarioResult, dict[str, Any]]:
+    """运行单个规划器在单个场景中的完整离线闭环仿真并采集指标。
+
+    当 record_trace=True 时，额外返回紧凑的逐帧回放轨迹字典（供交互式 HTML 回放器使用）。
+    """
     pose = scenario.start
     vel = (0.0, 0.0)
     gx, gy = scenario.path[-1]
@@ -326,6 +332,16 @@ def run_scenario(
     total_cmd_s = 0.0
     w_jerk_sum = 0.0
     steps = 0
+    frames: list[dict[str, Any]] = []
+
+    def _pack_dyn_obs(obs_list: list[Any]) -> list[list[float]]:
+        # 跳过固定四面墙，只记录家具或动态圆障以大幅压缩回放体积
+        packed: list[list[float]] = []
+        for item in obs_list:
+            if item in ROOM_WALL_BOXES:
+                continue
+            packed.append([round(float(v), 3) for v in item])
+        return packed
 
     for step in range(scenario.max_steps):
         sim_t = step * DT
@@ -336,13 +352,42 @@ def run_scenario(
         if clr <= 0.0:
             collided = True
 
-        if math.hypot(gx - pose[0], gy - pose[1]) <= GOAL_TOL:
+        done_now = math.hypot(gx - pose[0], gy - pose[1]) <= GOAL_TOL
+        if done_now:
             reached = True
+            if record_trace:
+                frames.append({
+                    "t": round(sim_t, 2),
+                    "p": [round(pose[0], 3), round(pose[1], 3), round(pose[2], 3)],
+                    "v": round(vel[0], 3),
+                    "w": round(vel[1], 3),
+                    "clr": round(clr, 3),
+                    "st": "GOAL_REACHED",
+                    "arc": [],
+                    "obs": _pack_dyn_obs(obs),
+                })
             break
 
         t0 = time.perf_counter()
         cmd = planner.compute_cmd(pose, vel, scenario.path, obs)
         total_cmd_s += time.perf_counter() - t0
+
+        if record_trace:
+            raw_arc = getattr(planner, "last_trajectory", None) or []
+            arc = [[round(pt[0], 3), round(pt[1], 3)] for pt in raw_arc[::2]]
+            if raw_arc and arc[-1] != [round(raw_arc[-1][0], 3), round(raw_arc[-1][1], 3)]:
+                arc.append([round(raw_arc[-1][0], 3), round(raw_arc[-1][1], 3)])
+            status = getattr(planner, "last_status", "TRACKING")
+            frames.append({
+                "t": round(sim_t, 2),
+                "p": [round(pose[0], 3), round(pose[1], 3), round(pose[2], 3)],
+                "v": round(vel[0], 3),
+                "w": round(vel[1], 3),
+                "clr": round(clr, 3),
+                "st": status,
+                "arc": arc,
+                "obs": _pack_dyn_obs(obs),
+            })
 
         prev_w = vel[1]
         pose, vel = _step_diff_drive(pose, vel, cmd, DT)
@@ -359,9 +404,21 @@ def run_scenario(
     if not reached and math.hypot(gx - pose[0], gy - pose[1]) <= GOAL_TOL:
         reached = True
 
+    if record_trace and (not frames or frames[-1]["t"] < round(steps * DT, 2)):
+        frames.append({
+            "t": round(steps * DT, 2),
+            "p": [round(pose[0], 3), round(pose[1], 3), round(pose[2], 3)],
+            "v": round(vel[0], 3),
+            "w": round(vel[1], 3),
+            "clr": round(final_clr, 3),
+            "st": "GOAL_REACHED" if reached else getattr(planner, "last_status", "TIMEOUT"),
+            "arc": [],
+            "obs": _pack_dyn_obs(final_obs),
+        })
+
     avg_ms = (total_cmd_s / max(1, steps)) * 1000.0
     smoothness = w_jerk_sum / max(1, steps)
-    return ScenarioResult(
+    res = ScenarioResult(
         planner=planner_name,
         scenario=scenario.name,
         reached=reached,
@@ -372,6 +429,20 @@ def run_scenario(
         sim_time_s=round(steps * DT, 2),
         steps=steps,
     )
+    if not record_trace:
+        return res
+    trace = {
+        "planner": planner_name,
+        "reached": reached,
+        "collided": collided,
+        "min_clearance_m": round(min_clearance, 3),
+        "avg_time_ms": round(avg_ms, 3),
+        "smoothness_rad_s2": round(smoothness, 3),
+        "sim_time_s": res.sim_time_s,
+        "steps": steps,
+        "frames": frames,
+    }
+    return res, trace
 
 
 def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
@@ -462,10 +533,67 @@ def format_markdown_tables(
     return "\n".join(lines)
 
 
+def run_benchmark_with_traces() -> tuple[list[ScenarioResult], list[dict[str, Any]], dict[str, Any]]:
+    """执行完整对比基准并同时采集逐帧回放轨迹数据。"""
+    scenarios = build_default_scenarios()
+    results: list[ScenarioResult] = []
+    payload_scenarios: list[dict[str, Any]] = []
+
+    for scenario in scenarios:
+        # 每个场景重新实例化规划器，确保内部状态互不串扰
+        planners = [
+            ("Pure Pursuit", PurePursuitAdapter()),
+            ("DWA", DWALocalPlanner(DWAConfig())),
+        ]
+        runs: dict[str, dict[str, Any]] = {}
+        for name, planner in planners:
+            res, trace = run_scenario(name, planner, scenario, record_trace=True)
+            results.append(res)
+            runs[name] = trace
+        payload_scenarios.append({
+            "name": scenario.name,
+            "description": scenario.description,
+            "path": [[round(px, 3), round(py, 3)] for px, py in scenario.path],
+            "goal": [round(scenario.path[-1][0], 3), round(scenario.path[-1][1], 3)],
+            "runs": runs,
+        })
+
+    summaries = summarize_results(results)
+    payload = {
+        "meta": {
+            "room_half": ROOM_HALF,
+            "robot_radius": ROBOT_RADIUS,
+            "safety_margin": DWAConfig().safety_margin,
+            "goal_tol": GOAL_TOL,
+            "dt": DT,
+        },
+        "walls": [[round(v, 3) for v in box] for box in ROOM_WALL_BOXES],
+        "summaries": summaries,
+        "scenarios": payload_scenarios,
+    }
+    return results, summaries, payload
+
+
 def main() -> None:
-    """命令行入口：运行对比基准并打印表格。"""
-    results, summaries = run_benchmark()
-    print(format_markdown_tables(results, summaries))
+    """命令行入口：运行对比基准，打印表格并可选导出离线交互式 HTML 回放器。"""
+    parser = argparse.ArgumentParser(description="Pure Pursuit 与 DWA 离线对比基准")
+    parser.add_argument(
+        "--html",
+        default="",
+        help="可选：导出零依赖离线交互式 HTML/Canvas 回放页面路径",
+    )
+    args = parser.parse_args()
+
+    if args.html:
+        from benchmark_viewer import export_html_viewer
+
+        results, summaries, payload = run_benchmark_with_traces()
+        out_path = export_html_viewer(payload, args.html)
+        print(format_markdown_tables(results, summaries))
+        print(f"\n已导出离线交互式回放器：{out_path}")
+    else:
+        results, summaries = run_benchmark()
+        print(format_markdown_tables(results, summaries))
 
 
 if __name__ == "__main__":
