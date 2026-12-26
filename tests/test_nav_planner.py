@@ -225,3 +225,84 @@ class TestPurePursuit:
         v, w = planner.pure_pursuit(path, 0.0, 0.0, 0.0, 0.01)
         assert math.isclose(v, planner.V_MIN, abs_tol=1e-6)
         assert math.isclose(w, 0.0, abs_tol=1e-6)
+
+    @pytest.mark.parametrize(
+        ("tgt_x", "tgt_y", "expected_sign"),
+        [
+            (-1.0, 0.0, 1.0),     # 正后方 |α| = π：必须原地转向不得倒退/背离目标直行
+            (-0.2, 0.5, 1.0),     # 左后方 α > TURN_IN_PLACE_RAD
+            (-0.2, -0.5, -1.0),   # 右后方 α < -TURN_IN_PLACE_RAD
+        ],
+    )
+    def test_large_heading_error_turns_in_place(
+        self,
+        planner: SimpleNamespace,
+        tgt_x: float,
+        tgt_y: float,
+        expected_sign: float,
+    ) -> None:
+        path = [(0.0, 0.0), (tgt_x, tgt_y)]
+        v, w = planner.pure_pursuit(path, 0.0, 0.0, 0.0, 1.0)
+        assert v == 0.0
+        assert math.isclose(w, expected_sign * min(planner.W_MAX, 0.90), abs_tol=1e-6)
+
+
+class TestFallbackAndWatchdog:
+    """P0-06 / P0-07：起点/目标落入膨胀区逃脱回退与首帧等待配置回归测试。"""
+
+    def test_find_nearest_safe_cell(self, planner: SimpleNamespace) -> None:
+        planner.logodds[80, 80] = 2.0
+        _, dist, _ = planner.build_costmap()
+
+        assert planner.find_nearest_safe_cell(None, dist, radius=8) is None
+        safe = planner.find_nearest_safe_cell((80, 80), dist, radius=8)
+        assert safe is not None
+        assert dist[safe[1], safe[0]] > planner.R_LETHAL
+        # 若搜索半径小于致死半径，应返回 None
+        assert planner.find_nearest_safe_cell((80, 80), dist, radius=1) is None
+
+    def test_plan_with_fallback_escapes_lethal_start(
+        self, planner: SimpleNamespace
+    ) -> None:
+        planner.logodds[:, :] = -1.0
+        # 构造障碍使起点 (80, 80) 深陷致死膨胀带内（四周 8 邻域均 <= R_LETHAL）
+        planner.logodds[80, 79:82] = 2.0
+        occ, dist, _ = planner.build_costmap()
+        start, goal = (80, 80), (105, 80)
+        assert dist[start[1], start[0]] <= planner.R_LETHAL
+        # 原生 astar 对被致死带完全包围的起点可能无法规划，plan_with_fallback 必须逃脱
+        path = planner.plan_with_fallback(start, goal, dist, occ, radius=8)
+        assert path is not None
+        assert path[0] == start
+        assert path[-1] == goal
+        assert dist[path[1][1], path[1][0]] > planner.R_LETHAL
+
+    def test_plan_with_fallback_snaps_goal_out_of_inflation(
+        self, planner: SimpleNamespace
+    ) -> None:
+        planner.logodds[:, :] = -1.0
+        planner.logodds[80, 80] = 2.0
+        occ, dist, _ = planner.build_costmap()
+        start, goal = (50, 80), (80, 80)
+        assert dist[goal[1], goal[0]] <= planner.R_LETHAL
+
+        path = planner.plan_with_fallback(start, goal, dist, occ, radius=8)
+        assert path is not None
+        assert path[0] == start
+        assert dist[path[-1][1], path[-1][0]] > planner.R_LETHAL
+
+    def test_plan_with_fallback_returns_none_when_enclosed(
+        self, planner: SimpleNamespace
+    ) -> None:
+        planner.logodds[:, :] = -1.0
+        planner.logodds[65:96, 65] = 2.0
+        planner.logodds[65:96, 95] = 2.0
+        planner.logodds[65, 65:96] = 2.0
+        planner.logodds[95, 65:96] = 2.0
+        occ, dist, _ = planner.build_costmap()
+        assert planner.plan_with_fallback((20, 20), (80, 80), dist, occ) is None
+
+    def test_wait_first_odom_timeout_configured(
+        self, planner: SimpleNamespace
+    ) -> None:
+        assert planner.WAIT_FIRST_ODOM_S >= 60.0

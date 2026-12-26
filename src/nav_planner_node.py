@@ -41,6 +41,8 @@ V_MAX, W_MAX, V_MIN = 0.70, 1.10, 0.20
 LOOKAHEAD = 0.45
 GOAL_TOL = 0.28
 REPLAN_DT = 0.50               # simulation seconds
+TURN_IN_PLACE_RAD = 1.2        # 约 68.8°：航向偏差过大时先原地转向
+WAIT_FIRST_ODOM_S = 180.0      # 等待首帧 /odom 的超时上限（秒）
 
 STATE = {"scan": None, "odom": None, "sim_t": None, "odom_wall": 0.0, "scan_wall": 0.0}
 CNT = {"scan_recv": 0, "odom_recv": 0, "cmd_pub": 0, "plan_pub": 0, "map_pub": 0}
@@ -56,7 +58,7 @@ pub_stat = node.create_publisher(String, "/nav_status", 1)
 
 def on_scan(m):
     STATE["scan"] = m
-    STATE["scan_wall"] = time.time()
+    STATE["scan_wall"] = time.monotonic()
     CNT["scan_recv"] += 1
 
 
@@ -65,7 +67,7 @@ def on_odom(m):
                      math.atan2(2 * (m.pose.pose.orientation.w * m.pose.pose.orientation.z),
                                 m.pose.pose.orientation.w ** 2 - m.pose.pose.orientation.z ** 2))
     STATE["sim_t"] = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-    STATE["odom_wall"] = time.time()
+    STATE["odom_wall"] = time.monotonic()
     CNT["odom_recv"] += 1
 
 
@@ -200,6 +202,64 @@ def astar(
     return None
 
 
+def find_nearest_safe_cell(
+    cell: tuple[int, int] | None,
+    dist: np.ndarray,
+    radius: int = 8,
+) -> tuple[int, int] | None:
+    """在指定半径内搜索距 cell 最近且超出致死膨胀区的安全栅格。"""
+    if cell is None:
+        return None
+    best = None
+    cx, cy = cell
+    for dj in range(-radius, radius + 1):
+        for di in range(-radius, radius + 1):
+            ii, jj = cx + di, cy + dj
+            if 0 <= ii < W and 0 <= jj < H and dist[jj, ii] > R_LETHAL:
+                d2 = di * di + dj * dj
+                if best is None or d2 < best[0]:
+                    best = (d2, (ii, jj))
+    return best[1] if best is not None else None
+
+
+def plan_with_fallback(
+    start: tuple[int, int] | None,
+    goal: tuple[int, int] | None,
+    dist: np.ndarray,
+    occ: np.ndarray,
+    radius: int = 8,
+) -> list[tuple[int, int]] | None:
+    """执行 A* 规划；若起点或目标落入致死膨胀区则尝试局部安全格逃脱回退。"""
+    if start is None or goal is None:
+        return None
+    cells = astar(start, goal, dist, occ)
+    if cells is not None:
+        return cells
+
+    safe_start = start
+    if dist[start[1], start[0]] <= R_LETHAL:
+        escaped = find_nearest_safe_cell(start, dist, radius)
+        if escaped is None:
+            return None
+        safe_start = escaped
+
+    safe_goal = goal
+    if dist[goal[1], goal[0]] <= R_LETHAL:
+        safe_goal = find_nearest_safe_cell(goal, dist, radius)
+    if safe_goal is None:
+        return None
+
+    cells = astar(safe_start, safe_goal, dist, occ)
+    if cells is None and safe_goal == goal:
+        alt_goal = find_nearest_safe_cell(goal, dist, radius)
+        if alt_goal is not None and alt_goal != goal:
+            cells = astar(safe_start, alt_goal, dist, occ)
+
+    if cells is not None and safe_start != start:
+        return [start] + cells
+    return cells
+
+
 def pure_pursuit(
     path_w: list[tuple[float, float]],
     x: float,
@@ -218,6 +278,9 @@ def pure_pursuit(
             break
     alpha = math.atan2(tgt[1] - y, tgt[0] - x) - yaw
     alpha = math.atan2(math.sin(alpha), math.cos(alpha))
+    if abs(alpha) > TURN_IN_PLACE_RAD:
+        turn_dir = 1.0 if alpha >= 0.0 else -1.0
+        return 0.0, turn_dir * min(W_MAX, 0.90)
     v = V_MAX * max(0.40, 1.0 - abs(alpha) / 1.15)
     v = min(v, 0.18 + 0.9 * dist_goal)
     v = max(V_MIN, v)
@@ -271,7 +334,7 @@ def plan_msg(stamp: Time, pts: list[tuple[float, float]]) -> Path:
     return p
 
 
-t0 = time.time()
+t0 = time.monotonic()
 travelled = 0.0
 last_pos = None
 last_map_t = None
@@ -289,7 +352,13 @@ print(f"[nav] RUNNING pid={os.getpid()} out={OUT} goals={GOALS}", flush=True)
 
 while True:
     rclpy.spin_once(node, timeout_sec=0.05)
-    now = time.time()
+    now = time.monotonic()
+    if STATE["odom_wall"] == 0.0 and (now - t0) > WAIT_FIRST_ODOM_S:
+        print(
+            f"[nav] ERROR: no /odom received within {WAIT_FIRST_ODOM_S:.0f} s, exiting",
+            flush=True,
+        )
+        break
     if now - t0 > 8.0 and STATE["odom_wall"] > 0 and now - STATE["odom_wall"] > 4.0:
         break
     if STATE["odom"] is None or STATE["scan"] is None or STATE["sim_t"] is None:
@@ -329,25 +398,15 @@ while True:
                 blocked = True
                 break
     if not all_done and ((sim_t - last_plan_t > REPLAN_DT) or blocked or not plan_pts):
-        t_pl = time.time()
+        t_pl = time.perf_counter()
         start = w2c(x, y)
         goalc = w2c(gx, gy)
-        cells = astar(start, goalc, dist, occ)
-        if cells is None and goalc is not None:                      # goal inside inflation: aim at its nearest free cell
-            best = None
-            for dj in range(-8, 9):
-                for di in range(-8, 9):
-                    ii, jj = goalc[0] + di, goalc[1] + dj
-                    if 0 <= ii < W and 0 <= jj < H and dist[jj, ii] > R_LETHAL:
-                        d2 = di * di + dj * dj
-                        if best is None or d2 < best[0]:
-                            best = (d2, (ii, jj))
-            if best:
-                cells = astar(start, best[1], dist, occ)
-        plan_ms = (time.time() - t_pl) * 1000.0
+        cells = plan_with_fallback(start, goalc, dist, occ)
+        plan_ms = (time.perf_counter() - t_pl) * 1000.0
         if cells:
             plan_pts = [c2w(i, j) for (i, j) in cells][::3] + [c2w(cells[-1][0], cells[-1][1])]
-            plan_pts.append((gx, gy))
+            if goalc is not None and dist[goalc[1], goalc[0]] > R_LETHAL:
+                plan_pts.append((gx, gy))
             last_plan_t = sim_t
             replans += 1
             pub_plan.publish(plan_msg(stamp, plan_pts))
@@ -395,7 +454,7 @@ while True:
                           "v": round(v, 2), "w": round(w, 2)}, ensure_ascii=False)
     pub_stat.publish(st)
 
-wall = time.time() - t0
+wall = time.monotonic() - t0
 stats = {"cmd_pub": CNT["cmd_pub"], "scan_recv": CNT["scan_recv"], "odom_recv": CNT["odom_recv"],
          "plan_pub": CNT["plan_pub"], "map_pub": CNT["map_pub"],
          "wall_s": round(wall, 2), "travelled_m": round(travelled, 2),

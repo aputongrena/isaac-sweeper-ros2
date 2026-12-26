@@ -75,6 +75,8 @@ def load_nav_planner() -> SimpleNamespace:
         "LOOKAHEAD",
         "GOAL_TOL",
         "REPLAN_DT",
+        "TURN_IN_PLACE_RAD",
+        "WAIT_FIRST_ODOM_S",
         "STATE",
         "w2c",
         "c2w",
@@ -82,6 +84,8 @@ def load_nav_planner() -> SimpleNamespace:
         "_neighbour8",
         "build_costmap",
         "astar",
+        "find_nearest_safe_cell",
+        "plan_with_fallback",
         "pure_pursuit",
     }
     ns: dict[str, Any] = {
@@ -96,9 +100,20 @@ def load_nav_planner() -> SimpleNamespace:
 
 
 def load_avoid_controller() -> SimpleNamespace:
-    """加载 src/ros_avoid_controller.py 中的扇区测距辅助函数与速度常量。"""
-    names = {"sector_min", "V_MAX", "W_MAX"}
-    ns: dict[str, Any] = {}
+    """加载 src/ros_avoid_controller.py 中的扇区测距、卡死窗口与速度常量。"""
+    names = {
+        "sector_min",
+        "V_MAX",
+        "W_MAX",
+        "HIST_MAXLEN",
+        "STUCK_WINDOW_S",
+        "RECOVER_DURATION_S",
+        "RECOVER_MAX_WALL_S",
+        "WAIT_FIRST_ODOM_S",
+        "calc_displacement_since",
+        "is_in_recovery",
+    }
+    ns: dict[str, Any] = {"math": math}
     mod = _extract_nodes("ros_avoid_controller.py", names)
     exec(compile(mod, str(SRC_DIR / "ros_avoid_controller.py"), "exec"), ns)
     return SimpleNamespace(**ns)
@@ -121,6 +136,11 @@ def load_sim_helpers(filename: str = "ros_nav_sim.py") -> SimpleNamespace:
         "FOV",
         "RANGE_MAX",
         "SENSE_OFF",
+        "MAX_CMD_V",
+        "MAX_CMD_W",
+        "MAX_SPIN_EVENTS",
+        "sanitize_cmd_vel",
+        "drain_callbacks",
         "sim_stamp",
         "_ray_box",
         "laser_scan_analytic",

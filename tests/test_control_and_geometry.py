@@ -51,6 +51,45 @@ class TestSectorMin:
         assert ctrl.sector_min(_make_scan([1.0, 2.0, 3.0], -1.0, 0.5, 3.5), 0.5, -0.5) == 9.9
 
 
+class TestStuckDetectionAndRecovery:
+    """P0-02：卡死历史队列容量、反向窗口查找与仿真时钟脱困回归测试。"""
+
+    def test_hist_capacity_covers_3s_at_30hz(self) -> None:
+        ctrl = load_avoid_controller()
+        # 30 Hz 下 3.0 s 至少需要 90 帧，当前 maxlen=256 应留出充足余量
+        assert ctrl.HIST_MAXLEN >= 180
+        assert ctrl.WAIT_FIRST_ODOM_S >= 60.0
+
+    def test_calc_displacement_picks_most_recent_sample_in_window(self) -> None:
+        import collections
+
+        ctrl = load_avoid_controller()
+        hist = collections.deque(maxlen=ctrl.HIST_MAXLEN)
+        # 模拟 30 Hz 共 150 帧（5.0 s）：前 2 s 移动了 1.0 m，后 3 s 完全卡住不动
+        for i in range(151):
+            sim_t = i / 30.0
+            x = min(1.0, sim_t * 0.5) if sim_t <= 2.0 else 1.0
+            hist.append((sim_t, x, 0.0))
+
+        # 反向查找必须命中 sim_t=2.0（位移 0.0），而不是最老的 sim_t=0.0（位移 1.0）
+        disp = ctrl.calc_displacement_since(hist, 5.0, 1.0, 0.0)
+        assert disp is not None
+        assert math.isclose(disp, 0.0, abs_tol=1e-6)
+
+        # 窗口未满 3.0 s 时返回 None
+        short_hist = collections.deque([(0.0, 0.0, 0.0), (1.0, 0.1, 0.0)], maxlen=ctrl.HIST_MAXLEN)
+        assert ctrl.calc_displacement_since(short_hist, 2.0, 0.1, 0.0) is None
+
+    def test_recovery_not_truncated_by_slow_wall_clock(self) -> None:
+        ctrl = load_avoid_controller()
+        # 0.1x 慢速离屏下，1.2 s 仿真脱困耗时约 11.1 s 墙钟，不得被旧 8.0 s 上限提前截断
+        assert ctrl.is_in_recovery(recover_until=10.2, sim_t=9.8, recover_wall0=100.0, now=111.5) is True
+        # 超过仿真脱困截止时间后必须退出
+        assert ctrl.is_in_recovery(recover_until=10.2, sim_t=10.2, recover_wall0=100.0, now=105.0) is False
+        # 超过墙钟僵死保护上限后必须退出
+        assert ctrl.is_in_recovery(recover_until=10.2, sim_t=9.8, recover_wall0=100.0, now=135.0) is False
+
+
 @pytest.mark.parametrize("sim_file", ["ros_nav_sim.py", "ros_sweeper_sim.py"])
 class TestSimGeometryAndStamp:
     """两个仿真脚本中几何射线求交与仿真时间戳的对齐测试。"""
@@ -93,3 +132,43 @@ class TestSimGeometryAndStamp:
         sim.OBST.append((1.2, 1.8, -0.5, 0.5))
         ranges_hit = sim.laser_scan_analytic(0.0, 0.0, 0.0)
         assert math.isclose(ranges_hit[center_idx], 1.2, abs_tol=1e-6)
+
+    @pytest.mark.parametrize(
+        ("v", "w", "expected"),
+        [
+            (0.3, -0.5, (0.3, -0.5)),
+            (2.5, -3.0, (0.80, -1.50)),
+            (-2.5, 3.0, (-0.80, 1.50)),
+            (float("nan"), 0.0, None),
+            (0.2, float("inf"), None),
+            (float("-inf"), 0.0, None),
+        ],
+    )
+    def test_sanitize_cmd_vel_filters_and_clamps(
+        self, sim_file: str, v: float, w: float, expected: tuple[float, float] | None
+    ) -> None:
+        sim = load_sim_helpers(sim_file)
+        assert sim.sanitize_cmd_vel(v, w) == expected
+
+    def test_drain_callbacks_bounded_and_early_exit(self, sim_file: str) -> None:
+        sim = load_sim_helpers(sim_file)
+        state = {"pending": 5, "seq": 0}
+
+        def fake_spin() -> None:
+            if state["pending"] > 0:
+                state["pending"] -= 1
+                state["seq"] += 1
+
+        # 排干 5 个就绪回调后立即停止
+        count = sim.drain_callbacks(fake_spin, lambda: state["seq"], max_events=64)
+        assert count == 5
+        assert state["pending"] == 0
+
+        # 持续有新回调时必须严格受 max_events 上限约束
+        inf_state = {"seq": 0}
+
+        def always_ready() -> None:
+            inf_state["seq"] += 1
+
+        capped = sim.drain_callbacks(always_ready, lambda: inf_state["seq"], max_events=7)
+        assert capped == 7

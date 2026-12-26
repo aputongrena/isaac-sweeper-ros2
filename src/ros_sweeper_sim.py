@@ -78,14 +78,50 @@ scan_pub = node.create_publisher(LaserScan, "/scan", 10)
 odom_pub = node.create_publisher(Odometry, "/odom", 10)
 tf_pub = node.create_publisher(TFMessage, "/tf", 10)
 
-CMD = {"v": 0.0, "w": 0.0, "stamp": 0.0}
-CNT = {"cmd_recv": 0, "scan_pub": 0, "odom_pub": 0, "tf_pub": 0}
+MAX_CMD_V = 0.80        # m/s，外部 /cmd_vel 线速度安全限幅
+MAX_CMD_W = 1.50        # rad/s，外部 /cmd_vel 角速度安全限幅
+MAX_SPIN_EVENTS = 64    # 单物理步有界排干回调上限，防止高频话题饿死 /cmd_vel
+
+CMD = {"v": 0.0, "w": 0.0, "stamp": None}
+CNT = {"cmd_recv": 0, "scan_pub": 0, "odom_pub": 0, "tf_pub": 0, "cb_seq": 0}
+
+
+def sanitize_cmd_vel(
+    v: float,
+    w: float,
+    max_v: float = MAX_CMD_V,
+    max_w: float = MAX_CMD_W,
+) -> tuple[float, float] | None:
+    """校验线速度/角速度为有限数值并执行安全限幅；若含 NaN/Inf 则返回 None。"""
+    vf = float(v)
+    wf = float(w)
+    if not (math.isfinite(vf) and math.isfinite(wf)):
+        return None
+    return (
+        max(-max_v, min(max_v, vf)),
+        max(-max_w, min(max_w, wf)),
+    )
+
+
+def drain_callbacks(spin_fn, get_seq, max_events: int = MAX_SPIN_EVENTS) -> int:
+    """有界排干当前就绪的 ROS2 回调队列，若本次未触发新回调则立即退出。"""
+    processed = 0
+    for _ in range(max_events):
+        before = get_seq()
+        spin_fn()
+        if get_seq() == before:
+            break
+        processed += 1
+    return processed
 
 
 def on_cmd(msg):
-    CMD["v"] = float(msg.linear.x)
-    CMD["w"] = float(msg.angular.z)
-    CMD["stamp"] = time.time()
+    CNT["cb_seq"] += 1
+    sanitized = sanitize_cmd_vel(msg.linear.x, msg.angular.z)
+    if sanitized is None:
+        return
+    CMD["v"], CMD["w"] = sanitized
+    CMD["stamp"] = time.monotonic()
     CNT["cmd_recv"] += 1
 
 
@@ -532,11 +568,14 @@ reach_check_frame = 0
 travelled = 0.0
 
 for i in range(args.frames):
-    rclpy.spin_once(node, timeout_sec=0.0)
+    drain_callbacks(
+        lambda: rclpy.spin_once(node, timeout_sec=0.0),
+        lambda: CNT["cb_seq"],
+    )
     v_cmd, w_cmd = CMD["v"], CMD["w"]
     if args.selftest_speed:
         v_cmd, w_cmd = args.selftest_speed, 0.0
-    elif time.time() - CMD["stamp"] > 2.0:      # watchdog: no cmd -> stop
+    elif CMD["stamp"] is None or (time.monotonic() - CMD["stamp"]) > 2.0:      # watchdog: no cmd -> stop
         v_cmd, w_cmd = 0.0, 0.0
 
     # diff drive inverse kinematics -> wheel angular velocity

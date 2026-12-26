@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Copy this file to src/ros2_env.sh (ignored via local overrides) or export these
+# variables before running src/run_all_nav_v3.sh / src/run_all_closed_loop.sh.
+# Replace placeholder paths with your own Isaac Sim / Isaac Lab installation.
+#
+# 使用说明：复制为 src/ros2_env.sh 或在启动前手动 export 下列变量；
+# 请将占位路径替换为你本机的 Isaac Sim / Isaac Lab 安装路径。
+
+export ISAACSIM_ROS2_CORE="${ISAACSIM_ROS2_CORE:-/path/to/isaacsim/exts/isaacsim.ros2.core}"
+export ROS2_PRELOAD_DIR="${ROS2_PRELOAD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+export ISAACLAB_PYTHON="${ISAACLAB_PYTHON:-/path/to/envs/isaaclab/bin/python}"
+
+export ROS_DISTRO="${ROS_DISTRO:-humble}"
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-77}"
+
+export AMENT_PREFIX_PATH="${ISAACSIM_ROS2_CORE}/${ROS_DISTRO}"
+export LD_LIBRARY_PATH="${ISAACSIM_ROS2_CORE}/${ROS_DISTRO}/lib:${LD_LIBRARY_PATH:-}"

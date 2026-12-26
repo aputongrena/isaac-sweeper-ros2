@@ -36,14 +36,14 @@ CNT = {"scan_recv": 0, "odom_recv": 0, "cmd_pub": 0}
 
 def on_scan(m):
     STATE["scan"] = m
-    STATE["scan_wall"] = time.time()
+    STATE["scan_wall"] = time.monotonic()
     CNT["scan_recv"] += 1
 
 
 def on_odom(m):
     STATE["odom"] = (m.pose.pose.position.x, m.pose.pose.position.y)
     STATE["sim_t"] = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-    STATE["odom_wall"] = time.time()
+    STATE["odom_wall"] = time.monotonic()
     CNT["odom_recv"] += 1
 
 
@@ -65,20 +65,62 @@ def sector_min(scan, a0: float, a1: float) -> float:
 
 
 V_MAX, W_MAX = 0.55, 1.05
+HIST_MAXLEN = 256              # 30 Hz 仿真时间下覆盖约 8.5 s 历史，满足 3.0 s / 90 帧窗口
+STUCK_WINDOW_S = 3.0
+RECOVER_DURATION_S = 1.2
+RECOVER_MAX_WALL_S = 30.0      # 防止 0.1x 离屏渲染提前截断 1.2 s 仿真脱困
+WAIT_FIRST_ODOM_S = 180.0
+
+
+def calc_displacement_since(
+    hist,
+    sim_t: float,
+    cur_x: float,
+    cur_y: float,
+    window_s: float = STUCK_WINDOW_S,
+) -> float | None:
+    """反向查找最接近 sim_t - window_s 的历史样本，计算该窗口内的累计位移。"""
+    for (t, hx, hy) in reversed(hist):
+        if t <= sim_t - window_s:
+            return math.hypot(cur_x - hx, cur_y - hy)
+    return None
+
+
+def is_in_recovery(
+    recover_until: float | None,
+    sim_t: float,
+    recover_wall0: float,
+    now: float,
+    max_wall_s: float = RECOVER_MAX_WALL_S,
+) -> bool:
+    """判定是否仍处于脱困阶段，以仿真时间为准，墙钟仅作僵死兜底上限。"""
+    return (
+        recover_until is not None
+        and sim_t < recover_until
+        and (now - recover_wall0) < max_wall_s
+    )
+
+
 cmd = Twist()
-hist = collections.deque(maxlen=64)      # (sim_t, x, y)
-recover_until = None                     # sim-time deadline of the escape manoeuvre
+hist = collections.deque(maxlen=HIST_MAXLEN)  # (sim_t, x, y)
+recover_until = None                          # sim-time deadline of the escape manoeuvre
 recover_wall0 = 0.0
 last_sim_seen = None
-t0 = time.time()
+t0 = time.monotonic()
 travelled = 0.0
 
 print(f"[ctrl] RUNNING pid={os.getpid()} out={OUT}", flush=True)
 
 while True:
     rclpy.spin_once(node, timeout_sec=0.08)
-    now = time.time()
+    now = time.monotonic()
 
+    if STATE["odom_wall"] == 0.0 and (now - t0) > WAIT_FIRST_ODOM_S:
+        print(
+            f"[ctrl] ERROR: no /odom received within {WAIT_FIRST_ODOM_S:.0f} s, exiting",
+            flush=True,
+        )
+        break
     if now - t0 > 6.0 and STATE["odom_wall"] > 0 and now - STATE["odom_wall"] > 4.0:
         break                                   # sim finished / went silent
 
@@ -95,21 +137,17 @@ while True:
         fwd = sector_min(sc, -0.42, 0.42)
         left = sector_min(sc, 0.35, 1.20)
         right = sector_min(sc, -1.20, -0.35)
-        rmin = min([r for r in sc.ranges if r < sc.range_max] or [sc.range_max])
+        rmin = min([r for r in sc.ranges if 0.02 < r < sc.range_max] or [sc.range_max])
 
-        in_recover = recover_until is not None and sim_t < recover_until and now - recover_wall0 < 8.0
+        in_recover = is_in_recovery(recover_until, sim_t, recover_wall0, now)
         if in_recover:
             v, w = -0.20, (0.75 if left >= right else -0.75)
         else:
             recover_until = None
             # stuck test: 3.0 s of SIM time with < 0.10 m progress AND a real close obstacle
-            disp3 = None
-            for (t, hx, hy) in hist:
-                if t <= sim_t - 3.0:
-                    disp3 = math.hypot(STATE["odom"][0] - hx, STATE["odom"][1] - hy)
-                    break
+            disp3 = calc_displacement_since(hist, sim_t, STATE["odom"][0], STATE["odom"][1])
             if disp3 is not None and disp3 < 0.10 and rmin < 0.55 and sim_t > 1.0:
-                recover_until = sim_t + 1.2
+                recover_until = sim_t + RECOVER_DURATION_S
                 recover_wall0 = now
                 v, w = -0.20, (0.75 if left >= right else -0.75)
             elif fwd < 0.62:
@@ -130,7 +168,7 @@ while True:
     CNT["cmd_pub"] += 1
     time.sleep(0.1)
 
-wall = time.time() - t0
+wall = time.monotonic() - t0
 stats = {"cmd_pub": CNT["cmd_pub"], "scan_recv": CNT["scan_recv"], "odom_recv": CNT["odom_recv"],
          "cmd_hz": round(CNT["cmd_pub"] / max(1e-6, wall), 2),
          "scan_hz": round(CNT["scan_recv"] / max(1e-6, wall), 2),
