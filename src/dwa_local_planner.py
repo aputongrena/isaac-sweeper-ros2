@@ -125,8 +125,16 @@ class Costmap2D:
         soft_cost_scale: float = 100.0,
         unknown_cost: float = 15.0,
     ) -> None:
-        if resolution <= 0.0 or not math.isfinite(resolution):
-            raise ValueError("栅格分辨率 resolution 必须为正的有限数值")
+        if (
+            not math.isfinite(resolution)
+            or resolution <= 0.0
+            or not math.isfinite(origin_x)
+            or not math.isfinite(origin_y)
+            or not math.isfinite(lethal_cost)
+            or not math.isfinite(soft_cost_scale)
+            or not math.isfinite(unknown_cost)
+        ):
+            raise ValueError("Costmap2D 坐标原点、分辨率与代价阈值必须为合法有限数值")
         self.data = data
         self.height = len(data)
         self.width = len(data[0]) if self.height > 0 else 0
@@ -139,10 +147,15 @@ class Costmap2D:
 
     def world_to_cell(self, x: float, y: float) -> tuple[int, int] | None:
         """将世界坐标 (x, y) 转为栅格索引 (i, j)，越界或非法值返回 None。"""
-        if not (math.isfinite(x) and math.isfinite(y)):
+        try:
+            xf = float(x)
+            yf = float(y)
+        except (TypeError, ValueError):
             return None
-        i = math.floor((x - self.origin_x) / self.resolution)
-        j = math.floor((y - self.origin_y) / self.resolution)
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            return None
+        i = math.floor((xf - self.origin_x) / self.resolution)
+        j = math.floor((yf - self.origin_y) / self.resolution)
         if 0 <= i < self.width and 0 <= j < self.height:
             return i, j
         return None
@@ -155,12 +168,18 @@ class Costmap2D:
         )
 
     def get_cost(self, x: float, y: float) -> float:
-        """查询世界坐标 (x, y) 处的栅格代价值；越界视为致死代价。"""
+        """查询世界坐标 (x, y) 处的栅格代价值；越界或异常单元格视为致死代价。"""
         cell = self.world_to_cell(x, y)
         if cell is None:
             return self.lethal_cost
         i, j = cell
-        raw = float(self.data[j][i])
+        try:
+            row = self.data[j]
+            if i >= len(row):
+                return self.lethal_cost
+            raw = float(row[i])
+        except (IndexError, TypeError, ValueError):
+            return self.lethal_cost
         if not math.isfinite(raw):
             return self.lethal_cost
         if raw < 0.0:
@@ -180,32 +199,78 @@ class Costmap2D:
         lethal_threshold: float | None = None,
     ) -> list[tuple[float, float]]:
         """提取机器人周围局部窗口内的致死栅格中心点，便于与几何障碍接口共用。"""
-        if not (math.isfinite(x) and math.isfinite(y)) or max_range <= 0.0:
+        try:
+            xf, yf, rf = float(x), float(y), float(max_range)
+        except (TypeError, ValueError):
+            return []
+        if not (math.isfinite(xf) and math.isfinite(yf) and math.isfinite(rf)) or rf <= 0.0:
+            return []
+        if self.height == 0 or self.width == 0:
             return []
         threshold = self.lethal_cost if lethal_threshold is None else float(lethal_threshold)
-        r_cells = max(1, int(math.ceil(max_range / self.resolution)))
-        cx = math.floor((x - self.origin_x) / self.resolution)
-        cy = math.floor((y - self.origin_y) / self.resolution)
+        r_cells = max(1, int(math.ceil(rf / self.resolution)))
+        cx = math.floor((xf - self.origin_x) / self.resolution)
+        cy = math.floor((yf - self.origin_y) / self.resolution)
         i_min = max(0, cx - r_cells)
         i_max = min(self.width - 1, cx + r_cells)
         j_min = max(0, cy - r_cells)
         j_max = min(self.height - 1, cy + r_cells)
-        max_r2 = max_range * max_range
+        max_r2 = rf * rf
 
         pts: list[tuple[float, float]] = []
         for j in range(j_min, j_max + 1):
             row = self.data[j]
+            row_len = len(row)
             wy = self.origin_y + (j + 0.5) * self.resolution
-            dy = wy - y
-            for i in range(i_min, i_max + 1):
-                raw = float(row[i])
+            dy = wy - yf
+            for i in range(i_min, min(i_max + 1, row_len)):
+                try:
+                    raw = float(row[i])
+                except (TypeError, ValueError):
+                    continue
                 if not math.isfinite(raw) or raw < threshold:
                     continue
                 wx = self.origin_x + (i + 0.5) * self.resolution
-                dx = wx - x
+                dx = wx - xf
                 if dx * dx + dy * dy <= max_r2:
                     pts.append((wx, wy))
         return pts
+
+
+def _validate_config(cfg: DWAConfig) -> None:
+    """校验 DWAConfig 全部关键参数范围与有限性，拒绝明显非法配置。"""
+    numeric_fields = (
+        cfg.v_max, cfg.v_min, cfg.w_max,
+        cfg.max_accel_v, cfg.max_decel_v, cfg.max_accel_w,
+        cfg.dt, cfg.sim_dt, cfg.predict_time,
+        cfg.robot_radius, cfg.safety_margin,
+        cfg.lookahead_dist, cfg.goal_tolerance, cfg.slow_down_dist, cfg.approach_gain,
+        cfg.heading_weight, cfg.clearance_weight, cfg.velocity_weight,
+        cfg.max_clearance_ref, cfg.free_space_horizon, cfg.heading_angle_ratio,
+        cfg.soft_cost_weight,
+    )
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in numeric_fields):
+        raise ValueError("DWAConfig 数值参数必须为有限实数")
+    if cfg.v_max <= 0.0:
+        raise ValueError("DWAConfig.v_max 必须大于 0")
+    if cfg.v_min > cfg.v_max:
+        raise ValueError("DWAConfig.v_min 不能大于 v_max")
+    if cfg.w_max <= 0.0:
+        raise ValueError("DWAConfig.w_max 必须大于 0")
+    if cfg.max_accel_v <= 0.0 or cfg.max_decel_v <= 0.0 or cfg.max_accel_w <= 0.0:
+        raise ValueError("DWAConfig 加减速度上限必须全部大于 0")
+    if cfg.dt <= 0.0 or cfg.sim_dt <= 0.0 or cfg.predict_time <= 0.0:
+        raise ValueError("DWAConfig 时间步长与预测时长必须全部大于 0")
+    if isinstance(cfg.v_samples, bool) or isinstance(cfg.w_samples, bool) or cfg.v_samples < 1 or cfg.w_samples < 1:
+        raise ValueError("DWAConfig 速度与角速度采样档位数至少为 1")
+    if cfg.robot_radius < 0.0 or cfg.safety_margin < 0.0 or cfg.goal_tolerance < 0.0:
+        raise ValueError("DWAConfig 半径、安全裕度与目标容差不能为负数")
+    if cfg.heading_weight < 0.0 or cfg.clearance_weight < 0.0 or cfg.velocity_weight < 0.0:
+        raise ValueError("DWAConfig 三项评价权重不能为负数")
+    if (cfg.heading_weight + cfg.clearance_weight + cfg.velocity_weight) <= 0.0:
+        raise ValueError("DWAConfig 三项评价权重之和必须大于 0")
+    if cfg.max_clearance_ref <= 0.0 or cfg.free_space_horizon <= 0.0:
+        raise ValueError("DWAConfig 距离参考上限与前向探测弧长必须大于 0")
 
 
 def _parse_obstacles(
@@ -219,7 +284,7 @@ def _parse_obstacles(
     points: list[tuple[float, float]] = []
     circles: list[tuple[float, float, float]] = []
     boxes: list[tuple[float, float, float, float]] = []
-    if obstacles is None:
+    if obstacles is None or isinstance(obstacles, (str, bytes)):
         return points, circles, boxes
 
     try:
@@ -228,6 +293,8 @@ def _parse_obstacles(
         return points, circles, boxes
 
     for item in iterator:
+        if isinstance(item, (str, bytes)):
+            continue
         try:
             n = len(item)
         except TypeError:
@@ -320,7 +387,9 @@ class DWALocalPlanner:
     """
 
     def __init__(self, config: DWAConfig | None = None) -> None:
-        self.cfg = config if config is not None else DWAConfig()
+        cfg = config if config is not None else DWAConfig()
+        _validate_config(cfg)
+        self.cfg = cfg
         # 供调试、日志与单元测试检查的最近一次规划状态
         self.last_status: str = "IDLE"
         self.last_window: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
@@ -605,30 +674,43 @@ class DWALocalPlanner:
         self.last_feasible_count = 0
 
         # ---- 1. 输入校验与极端异常兜底 ----
-        if pose is None or len(pose) < 3:
+        if pose is None or isinstance(pose, (str, bytes)):
             return self._emergency_stop("INVALID_INPUT")
         try:
+            if len(pose) < 3:
+                return self._emergency_stop("INVALID_INPUT")
             x, y, yaw = float(pose[0]), float(pose[1]), float(pose[2])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, IndexError):
             return self._emergency_stop("INVALID_INPUT")
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
             return self._emergency_stop("INVALID_INPUT")
 
-        if vel is None or len(vel) < 2:
+        if vel is None or isinstance(vel, (str, bytes)):
             return self._emergency_stop("INVALID_INPUT")
         try:
+            if len(vel) < 2:
+                return self._emergency_stop("INVALID_INPUT")
             v_cur, w_cur = float(vel[0]), float(vel[1])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, IndexError):
             return self._emergency_stop("INVALID_INPUT")
         if not (math.isfinite(v_cur) and math.isfinite(w_cur)):
             return self._emergency_stop("INVALID_INPUT")
 
-        if path is None:
+        if path is None or isinstance(path, (str, bytes)):
             return self._emergency_stop("EMPTY_PATH")
+        try:
+            path_iter = iter(path)
+        except TypeError:
+            return self._emergency_stop("INVALID_INPUT")
         clean_path: list[tuple[float, float]] = []
-        for pt in path:
-            if _is_finite_pair(pt):
-                clean_path.append((float(pt[0]), float(pt[1])))
+        for pt in path_iter:
+            if isinstance(pt, (str, bytes)):
+                continue
+            try:
+                if _is_finite_pair(pt):
+                    clean_path.append((float(pt[0]), float(pt[1])))
+            except TypeError:
+                continue
         if not clean_path:
             return self._emergency_stop("EMPTY_PATH")
 
@@ -642,9 +724,15 @@ class DWALocalPlanner:
 
         # ---- 2. 目标到达判断与减速停靠参考速度 ----
         goal_x, goal_y = clean_path[-1]
-        if dist_goal is not None and math.isfinite(float(dist_goal)):
-            true_dist_goal = max(0.0, float(dist_goal))
-        else:
+        true_dist_goal: float | None = None
+        if dist_goal is not None:
+            try:
+                dg = float(dist_goal)
+                if math.isfinite(dg):
+                    true_dist_goal = max(0.0, dg)
+            except (TypeError, ValueError):
+                true_dist_goal = None
+        if true_dist_goal is None:
             true_dist_goal = math.hypot(goal_x - x, goal_y - y)
 
         if true_dist_goal <= cfg.goal_tolerance:

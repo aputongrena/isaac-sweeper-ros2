@@ -413,3 +413,160 @@ class TestBenchmarkScript:
             assert 0.0 <= s["arrival_rate_pct"] <= 100.0
             assert math.isfinite(s["avg_time_ms"]) and s["avg_time_ms"] >= 0.0
             assert math.isfinite(s["smoothness_rad_s2"]) and s["smoothness_rad_s2"] >= 0.0
+
+
+class TestExtremeBoundaryAndConfigValidation:
+    """第 1 轮深化：极端配置参数、畸形输入类型与几何奇异值边界测试。"""
+
+    @pytest.mark.parametrize(
+        "bad_kwargs",
+        [
+            {"v_max": 0.0},
+            {"v_max": -0.5},
+            {"v_min": 0.8, "v_max": 0.7},
+            {"w_max": 0.0},
+            {"max_accel_v": 0.0},
+            {"max_decel_v": -1.0},
+            {"max_accel_w": float("nan")},
+            {"dt": 0.0},
+            {"sim_dt": -0.1},
+            {"predict_time": float("inf")},
+            {"v_samples": 0},
+            {"w_samples": False},
+            {"robot_radius": -0.1},
+            {"safety_margin": -0.05},
+            {"goal_tolerance": -0.1},
+            {"heading_weight": -0.1},
+            {"heading_weight": 0.0, "clearance_weight": 0.0, "velocity_weight": 0.0},
+            {"max_clearance_ref": 0.0},
+            {"free_space_horizon": 0.0},
+        ],
+    )
+    def test_invalid_dwa_config_rejected(self, bad_kwargs) -> None:
+        with pytest.raises(ValueError):
+            DWALocalPlanner(DWAConfig(**bad_kwargs))
+
+    @pytest.mark.parametrize(
+        "cm_kwargs",
+        [
+            {"resolution": 0.0},
+            {"resolution": -0.05},
+            {"resolution": float("nan")},
+            {"origin_x": float("inf")},
+            {"lethal_cost": float("nan")},
+        ],
+    )
+    def test_invalid_costmap_rejected(self, cm_kwargs) -> None:
+        with pytest.raises(ValueError):
+            Costmap2D([[0]], **cm_kwargs)
+
+    def test_jagged_and_empty_and_unknown_costmap_safe(self) -> None:
+        empty_cm = Costmap2D([])
+        assert empty_cm.world_to_cell(0.0, 0.0) is None
+        assert empty_cm.is_lethal(0.0, 0.0) is True
+        assert empty_cm.extract_obstacles(0.0, 0.0) == []
+
+        # 锯齿状行与未知格(-1)、非法字符串格、NaN 格
+        jagged = [[-1, 0, "bad", float("nan")], [0]]
+        jagged_cm = Costmap2D(jagged, origin_x=0.0, origin_y=0.0, resolution=1.0)
+        assert jagged_cm.get_cost(0.5, 0.5) == jagged_cm.unknown_cost
+        assert jagged_cm.is_lethal(0.5, 0.5) is False
+        assert jagged_cm.is_lethal(2.5, 0.5) is True   # 字符串格安全降级为致死
+        assert jagged_cm.is_lethal(3.5, 0.5) is True   # NaN 格安全降级为致死
+        assert jagged_cm.is_lethal(2.5, 1.5) is True   # 锯齿越界格安全降级为致死
+        assert jagged_cm.extract_obstacles(0.5, 0.5, max_range=float("nan")) == []
+
+    @pytest.mark.parametrize(
+        ("pose", "vel", "path", "obstacles"),
+        [
+            ("0,0,0", (0.0, 0.0), [(1.0, 0.0)], []),
+            (b"000", (0.0, 0.0), [(1.0, 0.0)], []),
+            (("bad", 0.0, 0.0), (0.0, 0.0), [(1.0, 0.0)], []),
+            (123, (0.0, 0.0), [(1.0, 0.0)], []),
+            ((0.0, 0.0, 0.0), "bad", [(1.0, 0.0)], []),
+            ((0.0, 0.0, 0.0), (None, 0.0), [(1.0, 0.0)], []),
+            ((0.0, 0.0, 0.0), (0.0, 0.0), "1,0", []),
+            ((0.0, 0.0, 0.0), (0.0, 0.0), 42, []),
+            ((0.0, 0.0, 0.0), (0.0, 0.0), ["bad", b"xy", (1 + 2j, 0.0)], []),
+        ],
+    )
+    def test_malformed_types_never_crash(self, pose, vel, path, obstacles) -> None:
+        planner = DWALocalPlanner()
+        assert planner.compute_cmd(pose, vel, path, obstacles) == (0.0, 0.0)
+        assert planner.last_status in {"INVALID_INPUT", "EMPTY_PATH"}
+
+    def test_dirty_obstacle_types_and_degenerate_geometry(self) -> None:
+        planner = DWALocalPlanner()
+        path = ((x, 0.0) for x in (0.0, 0.5, 1.0, 1.8))  # 验证生成器输入
+        dirty_obs = [
+            "bad",
+            42,
+            (1.0, -0.5, -0.3),             # 负半径圆：安全钳位为 0 半径点
+            (5.0, 4.0, 0.5, -0.5),         # x/y 反转 AABB：自动规范化
+            (6.0, 6.0, 0.0, 0.0),          # 退化点盒
+        ]
+        v, w = planner.compute_cmd((0.0, 0.0, 0.0), (0.2, 0.0), path, dirty_obs)
+        assert planner.last_status == "TRACKING"
+        assert math.isfinite(v) and math.isfinite(w)
+
+    def test_corrupted_dist_goal_falls_back_to_path_end(self) -> None:
+        planner = DWALocalPlanner()
+        path = [(0.0, 0.0), (2.0, 0.0)]
+        for bad_dg in ("bad", float("nan"), float("inf")):
+            v, w = planner.compute_cmd((0.0, 0.0, 0.0), (0.2, 0.0), path, [], dist_goal=bad_dg)
+            assert planner.last_status == "TRACKING"
+            assert v > 0.0 and math.isfinite(w)
+        # 负数 dist_goal 视为 0（已到达）
+        assert planner.compute_cmd((0.0, 0.0, 0.0), (0.2, 0.0), path, [], dist_goal=-1.0) == (0.0, 0.0)
+        assert planner.last_status == "GOAL_REACHED"
+
+    def test_angle_wrap_near_pi_and_large_unwrapped_yaw(self) -> None:
+        planner = DWALocalPlanner()
+        # 朝向 +pi-0.02，目标在 -pi+0.02（真实夹角仅约 0.04 rad，不得绕远路转 360°）
+        path = [(0.0, 0.0), (-1.5, 0.0)]
+        v, w = planner.compute_cmd((0.0, 0.0, math.pi - 0.02), (0.35, 0.0), path, [])
+        assert planner.last_status == "TRACKING"
+        assert v > 0.30
+        assert abs(w) < 0.25
+
+        # 超大未归一化航向角 1000.0 rad 仍正常计算且结果有限
+        v2, w2 = planner.compute_cmd((0.0, 0.0, 1000.0), (0.1, 0.0), [(0.0, 0.0), (1.5, 0.0)], [])
+        assert math.isfinite(v2) and math.isfinite(w2)
+
+    def test_single_waypoint_and_reverse_allowed_window(self) -> None:
+        planner = DWALocalPlanner(DWAConfig(v_min=-0.25, v_max=0.60))
+        v_lo, v_hi, _, _ = planner.compute_dynamic_window(0.0, 0.0)
+        assert v_lo < 0.0 and v_hi > 0.0
+
+        # 单路点且距离在容差外 -> 正常跟踪
+        v, w = planner.compute_cmd((0.0, 0.0, 0.0), (0.0, 0.0), [(1.5, 0.0)], [])
+        assert planner.last_status == "TRACKING"
+        assert math.isfinite(v) and math.isfinite(w)
+
+    def test_combined_obstacles_and_costmap_fusion(self) -> None:
+        # 左侧由几何障碍封锁，右侧由 costmap 致死格封锁，验证双源同时生效
+        grid = [[0 for _ in range(160)] for _ in range(160)]
+        cm = Costmap2D(grid, origin_x=-4.0, origin_y=-4.0, resolution=0.05)
+        for j in range(160):
+            for i in range(160):
+                wx, wy = cm.cell_to_world(i, j)
+                if 0.20 <= wx <= 0.80 and -0.55 <= wy <= -0.10:
+                    grid[j][i] = 100
+        left_geo = [(0.50, 0.28, 0.16)]
+        planner = DWALocalPlanner()
+        v, w = planner.compute_cmd(
+            pose=(0.0, 0.0, 0.0),
+            vel=(0.35, 0.0),
+            path=[(0.0, 0.0), (1.5, 0.0)],
+            obstacles=left_geo,
+            costmap=cm,
+        )
+        assert math.isfinite(v) and math.isfinite(w)
+        # 若找到可行轨迹则必须既不碰左侧几何圆也不踩右侧代价图致死区
+        if planner.last_status == "TRACKING":
+            for px, py, _ in planner.last_trajectory[1:]:
+                assert math.hypot(px - 0.50, py - 0.28) - 0.16 - planner.cfg.robot_radius > planner.cfg.safety_margin
+                assert not cm.is_lethal(px, py)
+        else:
+            assert (v, w) == (0.0, 0.0)
+            assert planner.last_status == "EMERGENCY_STOP"
