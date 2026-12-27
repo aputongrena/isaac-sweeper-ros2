@@ -12,7 +12,7 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-127_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-182_passed_(offline)-2EA043)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -49,7 +49,8 @@ Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundl
 - **Simulation-Time Discipline:** Every `/scan`, `/odom`, and `/tf` header stamp uses simulation time (`frame / fps`), preventing false timeouts under ~0.1× real-time offscreen rendering.
 - **Fixed-Azimuth Overhead Gimbal (v3.2):** Third-person camera sits south of the robot at fixed world azimuth with EMA smoothing (`α = 0.06`), eliminating yaw-induced cuts and wall clipping.
 - **Pure-Python DWA Local Planner & 6-Scenario Benchmark:** Zero-heavy-dependency `src/dwa_local_planner.py` aligned with `Costmap2D`, benchmarked against `Pure Pursuit` across 6 static/dynamic scenarios (`src/benchmark_planners.py`), doubling collision-free arrival rate (`33.3% → 66.7%`) with an interactive offline HTML replay viewer (`docs/dwa_benchmark_viewer.html` · **[Live Demo](https://aputongrena.github.io/demos/dwa-viewer/)**).
-- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (127 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
+- **Nav2-Style Inflation Layer + Path Smoother:** Exponential decay inflation layer on `Costmap2D` + pure-Python `src/path_smoother.py` (`gradient` / `cubic_spline` / `hybrid`) with high-density collision-safe fallback, reducing mean max curvature by **`47.8%`** and nearly doubling mean safety margin (**`+0.027 → +0.053 m`**).
+- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (182 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
 
 ---
 
@@ -263,7 +264,7 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-All 127 tests execute pure-algorithm functions from `src/` (including the original 54 AST-extracted checks plus DWA planner & extreme boundary tests) without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+All 182 tests execute pure-algorithm functions from `src/` (including the original 54 AST-extracted checks plus DWA planner, inflation layer, path smoother & extreme boundary tests) without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ### 2. Run the Full Simulation Stack
 

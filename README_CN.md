@@ -12,7 +12,7 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-127_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-182_passed_(offline)-2EA043)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -49,7 +49,8 @@
 - **严格仿真时钟纪律：** `/scan`、`/odom`、`/tf` 头部时间戳全部写入仿真时间（`帧号 / fps`），彻底解决离屏慢速渲染（约 0.1× 实时）引发的假卡死倒车。
 - **固定方位角高空云台（v3.2）：** 取消跟随偏航角的机位切换，固定在机器人南侧高空并做 EMA 平滑（`α = 0.06`），无跳切、不穿墙。
 - **纯 Python DWA 局部规划器与 6 场景基准：** 零重依赖实现 `src/dwa_local_planner.py`（对齐 `Costmap2D` 接口），在 6 组静态/动态场景下与 `Pure Pursuit` 同动力学对比（`src/benchmark_planners.py`），无碰撞到达率翻倍（`33.3% → 66.7%`），配离线交互 HTML 回放器（`docs/dwa_benchmark_viewer.html` · **[在线演示](https://aputongrena.github.io/demos/dwa-viewer/)**）。
-- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（127 项全通）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
+- **Nav2 风格膨胀层 + 路径平滑器：** 为 `Costmap2D` 补充指数衰减膨胀层，新增纯 Python `src/path_smoother.py`（支持 `gradient` / `cubic_spline` / `hybrid` 与高密度防碰撞回退校验），最大曲率降 **`47.8%`**、安全裕度提升近翻倍（**`+0.027 → +0.053 m`**）。
+- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（182 项全通）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
 
 ---
 
@@ -263,7 +264,7 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-共 127 条测试（原 54 条 AST 离线核心验证 + DWA 局部规划器与极端边界用例），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
+共 182 条测试（原 54 条 AST 离线核心验证 + DWA 局部规划器、膨胀层、路径平滑器与极端边界用例），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
 
 ### 2. 启动仿真与导航
 
