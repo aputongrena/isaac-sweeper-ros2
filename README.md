@@ -7,10 +7,12 @@
 [English](README.md) | [简体中文](README_CN.md)
 
 [![CI](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml/badge.svg)](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml)
+[![DWA Live Demo](https://img.shields.io/badge/Live_Demo-DWA_Viewer-38BDF8)](https://aputongrena.github.io/demos/dwa-viewer/)
+[![Nav Lab Live Demo](https://img.shields.io/badge/Live_Demo-6--Algo_Nav_Lab-0EA5E9)](https://aputongrena.github.io/demos/nav-lab/)
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-54_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-127_passed_(offline)-2EA043)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -25,6 +27,8 @@ Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundl
 ---
 
 ## Live Demos
+
+> **Interactive Browser Demos (zero install):** [DWA vs Pure Pursuit Offline Replay Viewer](https://aputongrena.github.io/demos/dwa-viewer/) · [6-Algorithm Path Planning Lab](https://aputongrena.github.io/demos/nav-lab/) · [DWA Chinese Guide](docs/dwa_local_planner_guide.md)
 
 | Reactive Closed-Loop Avoidance (v2) | Autonomous Mapping + A\* Navigation (v3.2) |
 | :---: | :---: |
@@ -44,7 +48,8 @@ Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundl
 - **Zero Ground-Truth Navigation:** Process B consumes only `/scan` and `/odom` to build the occupancy grid, inflate obstacles, plan paths with hand-written A\*, and track waypoints with Pure Pursuit.
 - **Simulation-Time Discipline:** Every `/scan`, `/odom`, and `/tf` header stamp uses simulation time (`frame / fps`), preventing false timeouts under ~0.1× real-time offscreen rendering.
 - **Fixed-Azimuth Overhead Gimbal (v3.2):** Third-person camera sits south of the robot at fixed world azimuth with EMA smoothing (`α = 0.06`), eliminating yaw-induced cuts and wall clipping.
-- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (54 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
+- **Pure-Python DWA Local Planner & 6-Scenario Benchmark:** Zero-heavy-dependency `src/dwa_local_planner.py` aligned with `Costmap2D`, benchmarked against `Pure Pursuit` across 6 static/dynamic scenarios (`src/benchmark_planners.py`), doubling collision-free arrival rate (`33.3% → 66.7%`) with an interactive offline HTML replay viewer (`docs/dwa_benchmark_viewer.html` · **[Live Demo](https://aputongrena.github.io/demos/dwa-viewer/)**).
+- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (127 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
 
 ---
 
@@ -170,6 +175,15 @@ All numbers below come directly from the recorded runs in [`docs/ros2_closed_loo
 
 ---
 
+### Pure Pursuit vs DWA Local Planner (6-Scenario Offline Benchmark)
+
+Reproduce locally via `python src/benchmark_planners.py` or inspect frame-by-frame in the **[online DWA Replay Viewer](https://aputongrena.github.io/demos/dwa-viewer/)** ([local HTML](docs/dwa_benchmark_viewer.html), [guide](docs/dwa_local_planner_guide.md)):
+
+| Planner | Arrival Rate | Collision-Free Arrival | Collisions | Min Clearance (worst / mean) | Avg Time (ms) | Smoothness (rad/s²) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `Pure Pursuit` | `100.0% (6/6)` | `33.3% (2/6)` | `4 / 6` | `-0.410 / -0.099 m` | `0.010` | `0.135` |
+| **`DWA`** | `66.7% (4/6)` | **`66.7% (4/6)`** | **`2 / 6`** | **`-0.187 / +0.027 m`** | `11.830` | `0.330` |
+
 ## Repository Structure
 
 ```text
@@ -182,9 +196,14 @@ isaac-sweeper-ros2/
 │   └── demo_vision_perception.gif   # Separate perception render (600x338, 99 frames)
 ├── docs/
 │   ├── CODE_REVIEW.md               # Deep repository audit (P0/P1/P2 findings & patches)
+│   ├── dwa_benchmark_viewer.html    # Zero-CDN interactive DWA vs Pure Pursuit replay viewer
+│   ├── dwa_local_planner_guide.md   # Chinese DWA guide, Mermaid diagrams & FAQ
 │   ├── nav_v3_report.md             # v3.2 measured acceptance report (Chinese)
 │   └── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
 ├── src/
+│   ├── benchmark_planners.py        # 6-scenario Pure Pursuit vs DWA offline benchmark
+│   ├── benchmark_viewer.py          # Generator for docs/dwa_benchmark_viewer.html
+│   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D
 │   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
 │   ├── ros2_preload.py              # RTLD_GLOBAL preload of bundled ROS2 Humble .so libs
 │   ├── ros_nav_sim.py               # Process A (v3.2): PhysX + LiDAR + fixed gimbal HUD
@@ -197,6 +216,7 @@ isaac-sweeper-ros2/
 │   └── report_gen_v2.py             # Markdown report generator for v2
 ├── tests/
 │   ├── _loader.py                   # Offline AST loader (no Isaac Sim / ROS2 required)
+│   ├── test_dwa_local_planner.py    # DWA config/costmap guards, rollout & boundary tests
 │   ├── test_nav_planner.py          # Grid, Log-Odds, costmap, A*, fallback, Pure Pursuit tests
 │   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
 ├── LICENSE                          # MIT License
@@ -243,7 +263,7 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-All 54 tests extract and execute the real pure-algorithm functions from `src/` via AST loading without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+All 127 tests execute pure-algorithm functions from `src/` (including the original 54 AST-extracted checks plus DWA planner & extreme boundary tests) without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ### 2. Run the Full Simulation Stack
 

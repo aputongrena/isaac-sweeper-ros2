@@ -7,10 +7,12 @@
 [English](README.md) | [简体中文](README_CN.md)
 
 [![CI](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml/badge.svg)](https://github.com/aputongrena/isaac-sweeper-ros2/actions/workflows/ci.yml)
+[![DWA Live Demo](https://img.shields.io/badge/Live_Demo-DWA_Viewer-38BDF8)](https://aputongrena.github.io/demos/dwa-viewer/)
+[![Nav Lab Live Demo](https://img.shields.io/badge/Live_Demo-6--Algo_Nav_Lab-0EA5E9)](https://aputongrena.github.io/demos/nav-lab/)
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-54_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-127_passed_(offline)-2EA043)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -25,6 +27,8 @@
 ---
 
 ## 演示效果
+
+> **浏览器直达在线演示（免安装）：** [DWA vs Pure Pursuit 离线交互回放器](https://aputongrena.github.io/demos/dwa-viewer/) · [6 算法路径规划实验室](https://aputongrena.github.io/demos/nav-lab/) · [DWA 中文手册与原理指南](docs/dwa_local_planner_guide.md)
 
 | 反应式闭环避障（v2） | 自主建图 + A\* 导航（v3.2） |
 | :---: | :---: |
@@ -44,7 +48,8 @@
 - **零真值地图导航：** 进程 B 仅订阅 `/scan` 与 `/odom`，完成建图、膨胀、手写 A\* 规划与 Pure Pursuit 路径跟踪。
 - **严格仿真时钟纪律：** `/scan`、`/odom`、`/tf` 头部时间戳全部写入仿真时间（`帧号 / fps`），彻底解决离屏慢速渲染（约 0.1× 实时）引发的假卡死倒车。
 - **固定方位角高空云台（v3.2）：** 取消跟随偏航角的机位切换，固定在机器人南侧高空并做 EMA 平滑（`α = 0.06`），无跳切、不穿墙。
-- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（54 项全通）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
+- **纯 Python DWA 局部规划器与 6 场景基准：** 零重依赖实现 `src/dwa_local_planner.py`（对齐 `Costmap2D` 接口），在 6 组静态/动态场景下与 `Pure Pursuit` 同动力学对比（`src/benchmark_planners.py`），无碰撞到达率翻倍（`33.3% → 66.7%`），配离线交互 HTML 回放器（`docs/dwa_benchmark_viewer.html` · **[在线演示](https://aputongrena.github.io/demos/dwa-viewer/)**）。
+- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（127 项全通）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
 
 ---
 
@@ -170,6 +175,15 @@ flowchart LR
 
 ---
 
+### Pure Pursuit vs DWA 局部规划（6 场景离线基准）
+
+本地复现：`python src/benchmark_planners.py`；交互逐帧回放：**[DWA 在线回放器](https://aputongrena.github.io/demos/dwa-viewer/)**（[本地单文件 HTML](docs/dwa_benchmark_viewer.html)、[中文指南](docs/dwa_local_planner_guide.md)）：
+
+| 规划器 | 到达率 | 无碰撞到达率 | 碰撞场景 | 最小净距（最差 / 均值） | 平均耗时 (ms) | 平滑度 (rad/s²) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `Pure Pursuit` | `100.0% (6/6)` | `33.3% (2/6)` | `4 / 6` | `-0.410 / -0.099 m` | `0.010` | `0.135` |
+| **`DWA`** | `66.7% (4/6)` | **`66.7% (4/6)`** | **`2 / 6`** | **`-0.187 / +0.027 m`** | `11.830` | `0.330` |
+
 ## 仓库目录结构
 
 ```text
@@ -182,9 +196,14 @@ isaac-sweeper-ros2/
 │   └── demo_vision_perception.gif   # 独立视觉感知渲染 GIF (600x338, 99 帧)
 ├── docs/
 │   ├── CODE_REVIEW.md               # 全仓深度审查报告（P0/P1/P2 分级与建议代码）
+│   ├── dwa_benchmark_viewer.html    # 零外链交互式 DWA vs Pure Pursuit 离线回放器
+│   ├── dwa_local_planner_guide.md   # DWA 中文手册、Mermaid 原理图与 FAQ
 │   ├── nav_v3_report.md             # v3.2 实测验收报告
 │   └── ros2_closed_loop_report.md   # v2 实测验收报告
 ├── src/
+│   ├── benchmark_planners.py        # 6 场景 Pure Pursuit vs DWA 离线对比基准
+│   ├── benchmark_viewer.py          # docs/dwa_benchmark_viewer.html 生成器
+│   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与 Costmap2D
 │   ├── ros2_env.sh.example          # 脱敏环境配置模板（复制为 src/ros2_env.sh 使用）
 │   ├── ros2_preload.py              # 内置 ROS2 Humble 动态库 RTLD_GLOBAL 预加载
 │   ├── ros_nav_sim.py               # 进程 A (v3.2)：PhysX + LiDAR + 固定云台 HUD
@@ -197,6 +216,7 @@ isaac-sweeper-ros2/
 │   └── report_gen_v2.py             # v2 验收报告生成脚本
 ├── tests/
 │   ├── _loader.py                   # 离线 AST 提取加载器（无需 Isaac Sim / ROS2）
+│   ├── test_dwa_local_planner.py    # DWA 参数/代价图防护、前向采样与极端边界测试
 │   ├── test_nav_planner.py          # 坐标、Log-Odds、代价图、A*、逃脱回退、Pure Pursuit 测试
 │   └── test_control_and_geometry.py # 扇区测距、卡死窗口、速度限幅、回调排干与射线测试
 ├── LICENSE                          # MIT 开源协议
@@ -243,7 +263,7 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-共 54 条测试，通过 AST 加载器直接抽取并验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
+共 127 条测试（原 54 条 AST 离线核心验证 + DWA 局部规划器与极端边界用例），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
 
 ### 2. 启动仿真与导航
 
