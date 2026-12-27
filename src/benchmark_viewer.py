@@ -1,10 +1,12 @@
-"""零外部依赖的 Pure Pursuit vs DWA 离线交互式 HTML/Canvas 回放器生成器。
+"""零外部依赖的 Pure Pursuit / 原始折线 DWA / 膨胀层平滑路径 DWA 离线交互回放器生成器。
 
 设计重点（生产级交互体验）：
-- 视觉细节：深浅双色高对比度主题、色盲友好配色（琥珀虚线 vs 青蓝实线）、DPR 高清 Canvas、
+- 视觉细节：深浅双色高对比度主题、色盲友好配色（琥珀虚线 vs 天蓝实线 vs 青绿实线）、
+  可选膨胀代价热力图叠加、原始折线与平滑参考路径对比、DPR 高清 Canvas、
   时间轴碰撞刻度标记、实时遥测 HUD 与可点击场景汇总表；
 - 键盘快捷键：Space 播放/暂停、←/→ 单步（Shift 10 步）、R 重置、1-6 切换场景、
-  M 叠加/并排视图、T 轨迹线、A 安全裕度圈、L DWA 预测弧、D 深浅主题、? 帮助、Esc 关闭；
+  M 叠加/并排视图、T 轨迹线、A 安全裕度圈、L DWA 预测弧、S 平滑参考路径、I 膨胀代价层、
+  D 深浅主题、? 帮助、Esc 关闭；
 - 移动端/窄屏响应式：适配 360px 窄屏、触控友好的 >=44px 按钮热区、横向可滚动对比表；
 - 无障碍体验：语义化地标、跳至主内容链接、aria-label/aria-pressed/aria-live、
   可见焦点环、模态对话框焦点管理以及 prefers-reduced-motion 尊重。
@@ -21,7 +23,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pure Pursuit vs DWA 局部规划交互回放器</title>
+<title>Pure Pursuit vs 原始折线 DWA vs 膨胀层平滑路径 DWA 交互回放器</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -32,6 +34,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     --text-muted: #9fb0d0;
     --pp: #f59e0b;
     --dwa: #38bdf8;
+    --smdwa: #10b981;
     --ok: #34d399;
     --danger: #fb7185;
     --wall: #334155;
@@ -51,6 +54,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     --text-muted: #475569;
     --pp: #b45309;
     --dwa: #0369a1;
+    --smdwa: #047857;
     --ok: #047857;
     --danger: #be123c;
     --wall: #475569;
@@ -214,6 +218,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   }
   .dot-pp { background: var(--pp); }
   .dot-dwa { background: var(--dwa); }
+  .dot-smdwa { background: var(--smdwa); }
   .dot-col { background: var(--danger); }
   canvas {
     display: block;
@@ -273,7 +278,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   }
   .telemetry {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
     margin-top: 12px;
   }
@@ -410,7 +415,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <div class="wrap">
   <header class="topbar">
     <div class="brand">
-      <h1>Pure Pursuit vs DWA 局部规划交互回放器</h1>
+      <h1>DWA 局部规划与膨胀层路径平滑交互回放器</h1>
       <p id="scenario-desc">加载中...</p>
     </div>
     <div class="top-actions">
@@ -427,21 +432,22 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="canvas-grid" class="canvas-grid">
         <div class="stage-box" id="box-primary">
           <div class="stage-head">
-            <span id="stage-label-primary">叠加对比视图（Pure Pursuit 虚线 / DWA 实线）</span>
+            <span id="stage-label-primary">叠加对比视图（PP 虚线 / 原始 DWA 天蓝 / 平滑 DWA 青绿）</span>
             <span class="legend">
               <span><i class="dot dot-pp"></i>Pure Pursuit</span>
-              <span><i class="dot dot-dwa"></i>DWA</span>
+              <span><i class="dot dot-dwa"></i>原始折线 + DWA</span>
+              <span><i class="dot dot-smdwa"></i>平滑路径 + DWA</span>
               <span><i class="dot dot-col"></i>碰撞预警</span>
             </span>
           </div>
-          <canvas id="canvas-primary" role="img" aria-label="Pure Pursuit 与 DWA 轨迹叠加回放画布"></canvas>
+          <canvas id="canvas-primary" role="img" aria-label="三种导航方案轨迹叠加回放画布"></canvas>
         </div>
         <div class="stage-box" id="box-secondary" hidden>
           <div class="stage-head">
-            <span>DWA 局部规划器</span>
-            <span class="legend"><span><i class="dot dot-dwa"></i>预测圆弧 + 实时轨迹</span></span>
+            <span>膨胀层平滑路径 + DWA</span>
+            <span class="legend"><span><i class="dot dot-smdwa"></i>平滑参考线 + 预测圆弧 + 实走轨迹</span></span>
           </div>
-          <canvas id="canvas-secondary" role="img" aria-label="DWA 独立轨迹回放画布"></canvas>
+          <canvas id="canvas-secondary" role="img" aria-label="膨胀层平滑路径加 DWA 独立轨迹回放画布"></canvas>
         </div>
       </div>
 
@@ -472,29 +478,42 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <button type="button" class="chip" id="tgl-trails" aria-pressed="true">历史轨迹 <span class="kbd">T</span></button>
         <button type="button" class="chip" id="tgl-margin" aria-pressed="true">安全裕度圈 <span class="kbd">A</span></button>
         <button type="button" class="chip" id="tgl-arc" aria-pressed="true">DWA 预测弧 <span class="kbd">L</span></button>
+        <button type="button" class="chip" id="tgl-smooth-path" aria-pressed="true">平滑参考路径 <span class="kbd">S</span></button>
+        <button type="button" class="chip" id="tgl-inflation" aria-pressed="true">膨胀代价热力图 <span class="kbd">I</span></button>
       </div>
 
       <div class="telemetry">
         <div class="tel-card" id="tel-pp">
-          <div class="tel-title"><span>Pure Pursuit</span><span class="badge" id="pp-badge">--</span></div>
+          <div class="tel-title"><span>Pure Pursuit（原始折线）</span><span class="badge" id="pp-badge">--</span></div>
           <div class="kv">
             <div><span>线速度 v</span><strong id="pp-v">0.00 m/s</strong></div>
             <div><span>角速度 w</span><strong id="pp-w">0.00 rad/s</strong></div>
             <div><span>当前净距</span><strong id="pp-clr">0.000 m</strong></div>
             <div><span>最小净距</span><strong id="pp-min-clr">0.000 m</strong></div>
+            <div><span>路径长 / 曲率</span><strong id="pp-path">--</strong></div>
             <div><span>平均耗时</span><strong id="pp-ms">0.000 ms</strong></div>
-            <div><span>平滑度</span><strong id="pp-sm">0.000</strong></div>
           </div>
         </div>
         <div class="tel-card" id="tel-dwa">
-          <div class="tel-title"><span>DWA 局部规划</span><span class="badge" id="dwa-badge">--</span></div>
+          <div class="tel-title"><span>原始折线 + DWA</span><span class="badge" id="dwa-badge">--</span></div>
           <div class="kv">
             <div><span>线速度 v</span><strong id="dwa-v">0.00 m/s</strong></div>
             <div><span>角速度 w</span><strong id="dwa-w">0.00 rad/s</strong></div>
             <div><span>当前净距</span><strong id="dwa-clr">0.000 m</strong></div>
             <div><span>最小净距</span><strong id="dwa-min-clr">0.000 m</strong></div>
-            <div><span>平均耗时</span><strong id="dwa-ms">0.000 ms</strong></div>
+            <div><span>路径长 / 曲率</span><strong id="dwa-path">--</strong></div>
             <div><span>状态</span><strong id="dwa-st">IDLE</strong></div>
+          </div>
+        </div>
+        <div class="tel-card" id="tel-smdwa">
+          <div class="tel-title"><span>膨胀层平滑路径 + DWA</span><span class="badge" id="smdwa-badge">--</span></div>
+          <div class="kv">
+            <div><span>线速度 v</span><strong id="smdwa-v">0.00 m/s</strong></div>
+            <div><span>角速度 w</span><strong id="smdwa-w">0.00 rad/s</strong></div>
+            <div><span>当前净距</span><strong id="smdwa-clr">0.000 m</strong></div>
+            <div><span>最小净距</span><strong id="smdwa-min-clr">0.000 m</strong></div>
+            <div><span>路径长 / 曲率</span><strong id="smdwa-path">--</strong></div>
+            <div><span>平滑 / 状态</span><strong id="smdwa-st">IDLE</strong></div>
           </div>
         </div>
       </div>
@@ -508,13 +527,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th scope="col">规划器</th>
+              <th scope="col">方案</th>
               <th scope="col">到达率</th>
               <th scope="col">无碰撞到达率</th>
-              <th scope="col">碰撞场景</th>
-              <th scope="col">最小净距（最差 / 均值）</th>
-              <th scope="col">平均耗时</th>
-              <th scope="col">平滑度（越小越平）</th>
+              <th scope="col">均值路径长</th>
+              <th scope="col">最大曲率（均值/最差）</th>
+              <th scope="col">最小安全裕度（最差/均值）</th>
+              <th scope="col">平滑耗时</th>
+              <th scope="col">单拍耗时</th>
             </tr>
           </thead>
           <tbody id="summary-body"></tbody>
@@ -525,12 +545,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           <thead>
             <tr>
               <th scope="col">场景</th>
-              <th scope="col">Pure Pursuit 到达/碰撞</th>
-              <th scope="col">PP 最小净距</th>
-              <th scope="col">DWA 到达/碰撞</th>
-              <th scope="col">DWA 最小净距</th>
-              <th scope="col">DWA 耗时</th>
-              <th scope="col">DWA 平滑度</th>
+              <th scope="col">原始 DWA（总长 / 曲率 / 裕度）</th>
+              <th scope="col">平滑 DWA（总长 / 曲率 / 裕度）</th>
+              <th scope="col">原始 DWA 结果</th>
+              <th scope="col">平滑 DWA 结果</th>
+              <th scope="col">平滑耗时</th>
+              <th scope="col">平滑状态</th>
             </tr>
           </thead>
           <tbody id="detail-body"></tbody>
@@ -556,6 +576,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <div><span>显示历史轨迹</span><span class="kbd">T</span></div>
       <div><span>显示安全裕度圈</span><span class="kbd">A</span></div>
       <div><span>显示 DWA 预测弧</span><span class="kbd">L</span></div>
+      <div><span>显示平滑参考路径</span><span class="kbd">S</span></div>
+      <div><span>显示膨胀代价热力图</span><span class="kbd">I</span></div>
       <div><span>深浅色主题</span><span class="kbd">D</span></div>
       <div><span>打开/关闭帮助</span><span class="kbd">? / Esc</span></div>
     </div>
@@ -570,6 +592,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   const DATA = JSON.parse(document.getElementById("bench-data").textContent);
   const META = DATA.meta;
   const WALLS = DATA.walls || [];
+  const COSTMAPS = DATA.costmaps || {};
   const SCENARIOS = DATA.scenarios || [];
   const REDUCED_MOTION = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -582,6 +605,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     showTrails: true,
     showMargin: true,
     showArc: true,
+    showSmoothPath: true,
+    showInflation: true,
     theme: "dark",
     lastTick: 0,
     accum: 0,
@@ -622,6 +647,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     tglTrails: document.getElementById("tgl-trails"),
     tglMargin: document.getElementById("tgl-margin"),
     tglArc: document.getElementById("tgl-arc"),
+    tglSmoothPath: document.getElementById("tgl-smooth-path"),
+    tglInflation: document.getElementById("tgl-inflation"),
     summaryBody: document.getElementById("summary-body"),
     detailBody: document.getElementById("detail-body"),
     live: document.getElementById("live-region"),
@@ -653,7 +680,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   function maxFrames(sc) {
     const pp = sc.runs["Pure Pursuit"].frames.length;
     const dwa = sc.runs["DWA"].frames.length;
-    return Math.max(pp, dwa);
+    const sm = sc.runs["Smoothed + DWA"] ? sc.runs["Smoothed + DWA"].frames.length : 0;
+    return Math.max(pp, dwa, sm);
   }
 
   function frameAt(run, idx) {
@@ -670,7 +698,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       minX = Math.min(minX, pt[0]); maxX = Math.max(maxX, pt[0]);
       minY = Math.min(minY, pt[1]); maxY = Math.max(maxY, pt[1]);
     });
-    ["Pure Pursuit", "DWA"].forEach((name) => {
+    ["Pure Pursuit", "DWA", "Smoothed + DWA"].forEach((name) => {
+      if (!sc.runs[name]) return;
       sc.runs[name].frames.forEach((f) => {
         minX = Math.min(minX, f.p[0]); maxX = Math.max(maxX, f.p[0]);
         minY = Math.min(minY, f.p[1]); maxY = Math.max(maxY, f.p[1]);
@@ -716,6 +745,34 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     ctx.fillStyle = cssVar("--canvas-bg");
     ctx.fillRect(0, 0, w, h);
 
+    // 可选：静态膨胀代价层热力图（Nav2 指数衰减可视化）
+    const cm = state.showInflation ? COSTMAPS[sc.costmap_id] : null;
+    if (cm && cm.grid) {
+      const cellPx = cm.resolution * map.scale;
+      for (let j = 0; j < cm.height; j++) {
+        const row = cm.grid[j];
+        const wyTop = cm.origin_y + (j + 1) * cm.resolution;
+        const py = map.y(wyTop);
+        if (py + cellPx < 0 || py > h) continue;
+        for (let i = 0; i < cm.width; i++) {
+          const val = row[i];
+          if (val <= 1 || val >= 100) continue;
+          const wxLeft = cm.origin_x + i * cm.resolution;
+          const px = map.x(wxLeft);
+          if (px + cellPx < 0 || px > w) continue;
+          const alpha = Math.min(0.45, (val / 100) * 0.42);
+          if (val >= 98) {
+            ctx.fillStyle = "rgba(251, 113, 133, " + (alpha + 0.14).toFixed(3) + ")";
+          } else if (val >= 45) {
+            ctx.fillStyle = "rgba(245, 158, 11, " + alpha.toFixed(3) + ")";
+          } else {
+            ctx.fillStyle = "rgba(56, 189, 248, " + alpha.toFixed(3) + ")";
+          }
+          ctx.fillRect(px, py, cellPx + 0.5, cellPx + 0.5);
+        }
+      }
+    }
+
     // 世界坐标网格（0.5 m 间距）
     ctx.strokeStyle = cssVar("--grid");
     ctx.lineWidth = 1;
@@ -739,7 +796,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.fillRect(x0, y0, (b[1] - b[0]) * map.scale, (b[3] - b[2]) * map.scale);
     });
 
-    // 参考路径
+    // 原始折线参考路径
     ctx.save();
     ctx.strokeStyle = cssVar("--text-muted");
     ctx.globalAlpha = 0.55;
@@ -752,6 +809,22 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     });
     ctx.stroke();
     ctx.restore();
+
+    // 膨胀层平滑参考路径
+    if (state.showSmoothPath && sc.smoothed_path && sc.smoothed_path.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = cssVar("--smdwa");
+      ctx.globalAlpha = 0.72;
+      ctx.setLineDash([2, 3]);
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      sc.smoothed_path.forEach((pt, i) => {
+        if (i === 0) ctx.moveTo(map.x(pt[0]), map.y(pt[1]));
+        else ctx.lineTo(map.x(pt[0]), map.y(pt[1]));
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // 目标区域
     const goalR = META.goal_tol * map.scale;
@@ -811,7 +884,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         ctx.stroke();
         ctx.restore();
       }
-      if (runName === "DWA" && state.showArc && f.arc && f.arc.length > 1) {
+      if ((runName === "DWA" || runName === "Smoothed + DWA") && state.showArc && f.arc && f.arc.length > 1) {
         ctx.save();
         ctx.strokeStyle = color;
         ctx.globalAlpha = 0.55;
@@ -860,6 +933,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     if (mode === "both" || mode === "dwa") {
       drawRobot("DWA", cssVar("--dwa"), false);
     }
+    if ((mode === "both" || mode === "smdwa") && sc.runs["Smoothed + DWA"]) {
+      drawRobot("Smoothed + DWA", cssVar("--smdwa"), false);
+    }
   }
 
   function updateTelemetry() {
@@ -867,8 +943,10 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     const total = maxFrames(sc) - 1;
     const ppRun = sc.runs["Pure Pursuit"];
     const dwaRun = sc.runs["DWA"];
+    const smRun = sc.runs["Smoothed + DWA"] || dwaRun;
     const ppF = frameAt(ppRun, state.frame);
     const dwaF = frameAt(dwaRun, state.frame);
+    const smF = frameAt(smRun, state.frame);
 
     el.scrubber.max = String(total);
     el.scrubber.value = String(state.frame);
@@ -882,8 +960,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("pp-w").textContent = ppF.w.toFixed(2) + " rad/s";
     document.getElementById("pp-clr").textContent = ppF.clr.toFixed(3) + " m";
     document.getElementById("pp-min-clr").textContent = ppRun.min_clearance_m.toFixed(3) + " m";
+    document.getElementById("pp-path").textContent = (ppRun.path_length_m || 0).toFixed(2) + "m / " + (ppRun.path_max_curvature || 0).toFixed(2);
     document.getElementById("pp-ms").textContent = ppRun.avg_time_ms.toFixed(3) + " ms";
-    document.getElementById("pp-sm").textContent = ppRun.smoothness_rad_s2.toFixed(3);
 
     const dwaBadge = document.getElementById("dwa-badge");
     dwaBadge.textContent = dwaRun.collided ? "碰撞" : (dwaRun.reached ? "安全到达" : "未到达");
@@ -892,15 +970,26 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("dwa-w").textContent = dwaF.w.toFixed(2) + " rad/s";
     document.getElementById("dwa-clr").textContent = dwaF.clr.toFixed(3) + " m";
     document.getElementById("dwa-min-clr").textContent = dwaRun.min_clearance_m.toFixed(3) + " m";
-    document.getElementById("dwa-ms").textContent = dwaRun.avg_time_ms.toFixed(3) + " ms";
+    document.getElementById("dwa-path").textContent = (dwaRun.path_length_m || 0).toFixed(2) + "m / " + (dwaRun.path_max_curvature || 0).toFixed(2);
     document.getElementById("dwa-st").textContent = dwaF.st;
+
+    const smBadge = document.getElementById("smdwa-badge");
+    smBadge.textContent = smRun.collided ? "碰撞" : (smRun.reached ? "安全到达" : "未到达");
+    smBadge.className = "badge " + (smRun.collided ? "badge-danger" : (smRun.reached ? "badge-ok" : "badge-warn"));
+    document.getElementById("smdwa-v").textContent = smF.v.toFixed(2) + " m/s";
+    document.getElementById("smdwa-w").textContent = smF.w.toFixed(2) + " rad/s";
+    document.getElementById("smdwa-clr").textContent = smF.clr.toFixed(3) + " m";
+    document.getElementById("smdwa-min-clr").textContent = smRun.min_clearance_m.toFixed(3) + " m";
+    document.getElementById("smdwa-path").textContent = (smRun.path_length_m || 0).toFixed(2) + "m / " + (smRun.path_max_curvature || 0).toFixed(2);
+    document.getElementById("smdwa-st").textContent = (smRun.smooth_time_ms || 0).toFixed(1) + "ms / " + smF.st;
   }
 
   function renderTickMarks() {
     const sc = currentScenario();
     const total = Math.max(1, maxFrames(sc) - 1);
     el.tickMarks.textContent = "";
-    const dwaFrames = sc.runs["DWA"].frames;
+    const checkRun = sc.runs["Smoothed + DWA"] || sc.runs["DWA"];
+    const dwaFrames = checkRun.frames;
     const step = Math.max(1, Math.floor(dwaFrames.length / 80));
     for (let i = 0; i < dwaFrames.length; i += step) {
       if (dwaFrames[i].clr <= 0) {
@@ -914,8 +1003,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   function draw() {
     if (state.split) {
-      drawSceneOnCanvas(el.cPrimary, "pp");
-      drawSceneOnCanvas(el.cSecondary, "dwa");
+      drawSceneOnCanvas(el.cPrimary, "dwa");
+      drawSceneOnCanvas(el.cSecondary, "smdwa");
     } else {
       drawSceneOnCanvas(el.cPrimary, "both");
     }
@@ -959,8 +1048,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     el.btnMode.setAttribute("aria-pressed", String(state.split));
     el.btnMode.firstChild.textContent = state.split ? "叠加视图 " : "并排视图 ";
     el.stageLabelPrimary.textContent = state.split
-      ? "Pure Pursuit（几何路径跟踪基线）"
-      : "叠加对比视图（Pure Pursuit 虚线 / DWA 实线）";
+      ? "原始折线 + DWA（对照）"
+      : "叠加对比视图（PP 虚线 / 原始 DWA 天蓝 / 平滑 DWA 青绿）";
     draw();
     announce(state.split ? "已切换为并排对比视图" : "已切换为叠加对比视图");
   }
@@ -995,10 +1084,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
         s.planner,
         s.arrival_rate_pct.toFixed(1) + "% (" + s.reached + "/" + s.scenarios + ")",
         s.safe_arrival_rate_pct.toFixed(1) + "% (" + s.safe_reached + "/" + s.scenarios + ")",
-        s.collisions + "/" + s.scenarios,
+        (s.avg_path_length_m || 0).toFixed(3) + " m",
+        (s.path_max_curvature_mean || 0).toFixed(3) + " / " + (s.path_max_curvature_worst || 0).toFixed(3),
         s.min_clearance_worst_m.toFixed(3) + " / " + s.min_clearance_mean_m.toFixed(3) + " m",
+        (s.avg_smooth_time_ms || 0).toFixed(2) + " ms",
         s.avg_time_ms.toFixed(3) + " ms",
-        s.smoothness_rad_s2.toFixed(3) + " rad/s²",
       ];
       cells.forEach((txt) => {
         const td = document.createElement("td");
@@ -1013,16 +1103,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       tr.tabIndex = 0;
       tr.setAttribute("role", "button");
       tr.setAttribute("aria-label", "查看场景 " + sc.name);
-      const pp = sc.runs["Pure Pursuit"];
       const dwa = sc.runs["DWA"];
+      const sm = sc.runs["Smoothed + DWA"] || dwa;
       const cells = [
         sc.name,
-        (pp.reached ? "到达" : "未达") + " / " + (pp.collided ? "碰撞" : "零碰"),
-        pp.min_clearance_m.toFixed(3) + " m",
+        (dwa.path_length_m || 0).toFixed(2) + "m / " + (dwa.path_max_curvature || 0).toFixed(2) + " / " + dwa.min_clearance_m.toFixed(3) + "m",
+        (sm.path_length_m || 0).toFixed(2) + "m / " + (sm.path_max_curvature || 0).toFixed(2) + " / " + sm.min_clearance_m.toFixed(3) + "m",
         (dwa.reached ? "到达" : "未达") + " / " + (dwa.collided ? "碰撞" : "零碰"),
-        dwa.min_clearance_m.toFixed(3) + " m",
-        dwa.avg_time_ms.toFixed(3) + " ms",
-        dwa.smoothness_rad_s2.toFixed(3),
+        (sm.reached ? "到达" : "未达") + " / " + (sm.collided ? "碰撞" : "零碰"),
+        (sm.smooth_time_ms || 0).toFixed(2) + " ms",
+        sm.smooth_status || "RAW",
       ];
       cells.forEach((txt) => {
         const td = document.createElement("td");
@@ -1076,6 +1166,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   bindToggle(el.tglTrails, "showTrails");
   bindToggle(el.tglMargin, "showMargin");
   bindToggle(el.tglArc, "showArc");
+  bindToggle(el.tglSmoothPath, "showSmoothPath");
+  bindToggle(el.tglInflation, "showInflation");
 
   document.addEventListener("keydown", (ev) => {
     const tag = (ev.target && ev.target.tagName) || "";
@@ -1093,6 +1185,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     else if (ev.key === "t" || ev.key === "T") { el.tglTrails.click(); }
     else if (ev.key === "a" || ev.key === "A") { el.tglMargin.click(); }
     else if (ev.key === "l" || ev.key === "L") { el.tglArc.click(); }
+    else if (ev.key === "s" || ev.key === "S") { el.tglSmoothPath.click(); }
+    else if (ev.key === "i" || ev.key === "I") { el.tglInflation.click(); }
     else if (ev.key === "d" || ev.key === "D") { el.btnTheme.click(); }
     else if (ev.key === "?" || ev.key === "h" || ev.key === "H") {
       if (el.modal.classList.contains("open")) closeHelp();

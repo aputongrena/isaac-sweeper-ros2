@@ -408,12 +408,15 @@ class TestBenchmarkScript:
 
     def test_benchmark_runs_and_returns_valid_metrics(self) -> None:
         results, summaries = run_benchmark()
-        assert len(results) == 12  # 6 个场景 x 2 个规划器
-        assert {s["planner"] for s in summaries} == {"Pure Pursuit", "DWA"}
+        assert len(results) == 18  # 6 个场景 x 3 个方案
+        assert {s["planner"] for s in summaries} == {"Pure Pursuit", "DWA", "Smoothed + DWA"}
         for s in summaries:
             assert 0.0 <= s["arrival_rate_pct"] <= 100.0
             assert math.isfinite(s["avg_time_ms"]) and s["avg_time_ms"] >= 0.0
             assert math.isfinite(s["smoothness_rad_s2"]) and s["smoothness_rad_s2"] >= 0.0
+            assert math.isfinite(s["avg_path_length_m"]) and s["avg_path_length_m"] > 0.0
+            assert math.isfinite(s["path_max_curvature_worst"]) and s["path_max_curvature_worst"] >= 0.0
+            assert math.isfinite(s["avg_smooth_time_ms"]) and s["avg_smooth_time_ms"] >= 0.0
 
 
 class TestExtremeBoundaryAndConfigValidation:
@@ -578,9 +581,10 @@ class TestInteractiveViewerExport:
 
     def test_export_html_viewer_self_contained_and_accessible(self, tmp_path: pathlib.Path) -> None:
         results, summaries, payload = run_benchmark_with_traces()
-        assert len(results) == 12
-        assert len(summaries) == 2
+        assert len(results) == 18
+        assert len(summaries) == 3
         assert len(payload["scenarios"]) == 6
+        assert "costmaps" in payload and len(payload["costmaps"]) >= 2
 
         out_file = export_html_viewer(payload, tmp_path / "viewer.html")
         html = out_file.read_text(encoding="utf-8")
@@ -594,7 +598,11 @@ class TestInteractiveViewerExport:
         assert 'role="dialog"' in html
         assert "skip-link" in html
         assert "btn-theme" in html
+        assert "tgl-smooth-path" in html
+        assert "tgl-inflation" in html
+        assert "Smoothed + DWA" in html
         assert "scrubber" in html
         # 内嵌 JSON 应完整包含全部 6 个场景
         for sc in payload["scenarios"]:
             assert sc["name"] in html
+            assert "smoothed_path" in sc

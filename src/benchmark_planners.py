@@ -23,7 +23,17 @@ SRC_DIR = pathlib.Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from dwa_local_planner import DWAConfig, DWALocalPlanner  # noqa: E402
+from dwa_local_planner import (  # noqa: E402
+    Costmap2D,
+    DWAConfig,
+    DWALocalPlanner,
+    InflationConfig,
+)
+from path_smoother import (  # noqa: E402
+    PathSmoother,
+    PathSmootherConfig,
+    compute_path_metrics,
+)
 
 # 与 ros_nav_sim.py / nav_planner_node.py 保持一致的基准参数
 ROOM_HALF = 4.0
@@ -36,6 +46,20 @@ MAX_DECEL_V = 1.50
 MAX_ACCEL_W = 2.20
 V_MAX = 0.70
 W_MAX = 1.10
+
+# 默认膨胀层与路径平滑器参数（对齐 Nav2 概念与车体半径）
+DEFAULT_INFLATION_CFG = InflationConfig(
+    robot_radius=ROBOT_RADIUS,
+    inflation_radius=0.55,
+    cost_scaling_factor=5.0,
+)
+DEFAULT_SMOOTHER_CFG = PathSmootherConfig(
+    mode="hybrid",
+    resample_spacing=0.22,
+    output_spacing=0.16,
+    robot_radius=ROBOT_RADIUS,
+    safety_margin=0.04,
+)
 
 # 与 ros_nav_sim.py 房间家具布局一致的静态 AABB 障碍 (xmin, xmax, ymin, ymax)
 ROOM_FURNITURE_BOXES: list[tuple[float, float, float, float]] = [
@@ -140,6 +164,8 @@ class BenchmarkScenario:
     start: tuple[float, float, float]
     path: list[tuple[float, float]]
     obstacles_at: Callable[[float], list[Any]]
+    static_obstacles: tuple[Any, ...] = ()
+    costmap_id: str = "walls_only"
     max_steps: int = MAX_STEPS
 
 
@@ -156,6 +182,12 @@ class ScenarioResult:
     smoothness_rad_s2: float
     sim_time_s: float
     steps: int
+    path_length_m: float = 0.0
+    path_max_curvature: float = 0.0
+    traj_length_m: float = 0.0
+    smooth_time_ms: float = 0.0
+    smooth_status: str = "RAW"
+    fallback_used: bool = False
 
 
 def _point_to_aabb_dist(
@@ -241,6 +273,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
             start=(-1.55, -1.20, math.pi / 2),
             path=furniture_path,
             obstacles_at=lambda _t: list(room_static),
+            static_obstacles=tuple(room_static),
+            costmap_id="room_furniture",
         ),
         BenchmarkScenario(
             name="static_blocker",
@@ -248,6 +282,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
             start=(0.0, 0.0, 0.0),
             path=_build_line_path((0.0, 0.0), (3.20, 0.0)),
             obstacles_at=lambda _t: ROOM_WALL_BOXES + [(1.60, 0.0, 0.25)],
+            static_obstacles=tuple(ROOM_WALL_BOXES),
+            costmap_id="walls_only",
         ),
         BenchmarkScenario(
             name="dynamic_crossing",
@@ -255,6 +291,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
             start=(0.0, 0.0, 0.0),
             path=_build_line_path((0.0, 0.0), (3.30, 0.0)),
             obstacles_at=_dynamic_crossing,
+            static_obstacles=tuple(ROOM_WALL_BOXES),
+            costmap_id="walls_only",
         ),
         BenchmarkScenario(
             name="dynamic_headon",
@@ -262,6 +300,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
             start=(0.0, 0.0, 0.0),
             path=_build_line_path((0.0, 0.0), (3.20, 0.0)),
             obstacles_at=_dynamic_headon,
+            static_obstacles=tuple(ROOM_WALL_BOXES),
+            costmap_id="walls_only",
         ),
         BenchmarkScenario(
             name="narrow_slalom",
@@ -272,6 +312,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
                 (1.10, 0.26, 0.22),
                 (2.20, -0.26, 0.22),
             ],
+            static_obstacles=tuple(ROOM_WALL_BOXES),
+            costmap_id="walls_only",
         ),
         BenchmarkScenario(
             name="turn_with_dynamic",
@@ -279,6 +321,8 @@ def build_default_scenarios() -> list[BenchmarkScenario]:
             start=(-0.40, 0.0, 0.0),
             path=l_turn_path,
             obstacles_at=_sharp_turn_dynamic,
+            static_obstacles=tuple(ROOM_WALL_BOXES),
+            costmap_id="walls_only",
         ),
     ]
 
@@ -311,26 +355,92 @@ def _step_diff_drive(
     return (nx, ny, nyaw), (next_v, next_w)
 
 
+def _build_static_costmap_cache(
+    scenarios: list[BenchmarkScenario],
+) -> dict[str, Costmap2D]:
+    """按场景静态先验地图构建带指数衰减膨胀层的 Costmap2D 缓存（不偷看未来动态障碍）。"""
+    cache: dict[str, Costmap2D] = {}
+    for sc in scenarios:
+        if sc.costmap_id not in cache:
+            static_obs = list(sc.static_obstacles) if sc.static_obstacles else list(ROOM_WALL_BOXES)
+            cache[sc.costmap_id] = Costmap2D.from_obstacles(
+                static_obs,
+                width=160,
+                height=160,
+                origin_x=-ROOM_HALF,
+                origin_y=-ROOM_HALF,
+                resolution=0.05,
+                lethal_cost=100.0,
+                inflation=DEFAULT_INFLATION_CFG,
+            )
+    return cache
+
+
+def _downsample_costmap_for_viewer(cm: Costmap2D, factor: int = 4) -> dict[str, Any]:
+    """将 160x160 膨胀代价图按块取最大值降采样为紧凑整数矩阵，供离线 HTML 叠加渲染。"""
+    out_h = max(1, cm.height // factor)
+    out_w = max(1, cm.width // factor)
+    rows: list[list[int]] = []
+    for bj in range(out_h):
+        j0 = bj * factor
+        j1 = min(cm.height, j0 + factor)
+        out_row: list[int] = []
+        for bi in range(out_w):
+            i0 = bi * factor
+            i1 = min(cm.width, i0 + factor)
+            peak = 0.0
+            for j in range(j0, j1):
+                src = cm.data[j]
+                for i in range(i0, min(i1, len(src))):
+                    val = float(src[i])
+                    if val > peak:
+                        peak = val
+            out_row.append(int(round(min(100.0, max(0.0, peak)))))
+        rows.append(out_row)
+    return {
+        "width": out_w,
+        "height": out_h,
+        "origin_x": cm.origin_x,
+        "origin_y": cm.origin_y,
+        "resolution": round(cm.resolution * factor, 4),
+        "grid": rows,
+    }
+
+
 def run_scenario(
     planner_name: str,
     planner: Any,
     scenario: BenchmarkScenario,
     *,
+    active_path: list[tuple[float, float]] | None = None,
+    costmap: Costmap2D | None = None,
+    smooth_time_ms: float = 0.0,
+    smooth_status: str = "RAW",
+    fallback_used: bool = False,
     record_trace: bool = False,
 ) -> ScenarioResult | tuple[ScenarioResult, dict[str, Any]]:
     """运行单个规划器在单个场景中的完整离线闭环仿真并采集指标。
 
     当 record_trace=True 时，额外返回紧凑的逐帧回放轨迹字典（供交互式 HTML 回放器使用）。
     """
+    ref_path = active_path if active_path is not None else scenario.path
+    path_metrics = compute_path_metrics(
+        ref_path,
+        costmap=costmap,
+        obstacles=list(scenario.static_obstacles) if scenario.static_obstacles else None,
+        robot_radius=ROBOT_RADIUS,
+    )
+
     pose = scenario.start
     vel = (0.0, 0.0)
-    gx, gy = scenario.path[-1]
+    gx, gy = ref_path[-1]
 
     min_clearance = math.inf
     collided = False
     reached = False
     total_cmd_s = 0.0
     w_jerk_sum = 0.0
+    traj_length_m = 0.0
     steps = 0
     frames: list[dict[str, Any]] = []
 
@@ -369,7 +479,10 @@ def run_scenario(
             break
 
         t0 = time.perf_counter()
-        cmd = planner.compute_cmd(pose, vel, scenario.path, obs)
+        if costmap is not None and isinstance(planner, DWALocalPlanner):
+            cmd = planner.compute_cmd(pose, vel, ref_path, obs, costmap=costmap)
+        else:
+            cmd = planner.compute_cmd(pose, vel, ref_path, obs)
         total_cmd_s += time.perf_counter() - t0
 
         if record_trace:
@@ -389,8 +502,10 @@ def run_scenario(
                 "obs": _pack_dyn_obs(obs),
             })
 
+        prev_pose = pose
         prev_w = vel[1]
         pose, vel = _step_diff_drive(pose, vel, cmd, DT)
+        traj_length_m += math.hypot(pose[0] - prev_pose[0], pose[1] - prev_pose[1])
         w_jerk_sum += abs(vel[1] - prev_w) / DT
         steps += 1
 
@@ -428,6 +543,12 @@ def run_scenario(
         smoothness_rad_s2=smoothness,
         sim_time_s=round(steps * DT, 2),
         steps=steps,
+        path_length_m=path_metrics.length_m,
+        path_max_curvature=path_metrics.max_curvature,
+        traj_length_m=traj_length_m,
+        smooth_time_ms=smooth_time_ms,
+        smooth_status=smooth_status,
+        fallback_used=fallback_used,
     )
     if not record_trace:
         return res
@@ -440,13 +561,19 @@ def run_scenario(
         "smoothness_rad_s2": round(smoothness, 3),
         "sim_time_s": res.sim_time_s,
         "steps": steps,
+        "path_length_m": round(path_metrics.length_m, 3),
+        "path_max_curvature": round(path_metrics.max_curvature, 3),
+        "traj_length_m": round(traj_length_m, 3),
+        "smooth_time_ms": round(smooth_time_ms, 3),
+        "smooth_status": smooth_status,
+        "fallback_used": fallback_used,
         "frames": frames,
     }
     return res, trace
 
 
 def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
-    """按规划器聚合并计算到达率、无碰撞到达率、最小障碍距离、平均耗时与平滑度。"""
+    """按规划器聚合并计算到达率、无碰撞到达率、路径总长、最大曲率、最小安全裕度与耗时。"""
     grouped: dict[str, list[ScenarioResult]] = {}
     for item in results:
         grouped.setdefault(item.planner, []).append(item)
@@ -460,7 +587,13 @@ def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
         worst_clr = min(r.min_clearance_m for r in items)
         mean_clr = sum(r.min_clearance_m for r in items) / max(1, n)
         avg_ms = sum(r.avg_time_ms for r in items) / max(1, n)
+        avg_smooth_ms = sum(r.smooth_time_ms for r in items) / max(1, n)
         smoothness = sum(r.smoothness_rad_s2 for r in items) / max(1, n)
+        avg_path_len = sum(r.path_length_m for r in items) / max(1, n)
+        avg_traj_len = sum(r.traj_length_m for r in items) / max(1, n)
+        max_k_worst = max(r.path_max_curvature for r in items)
+        max_k_mean = sum(r.path_max_curvature for r in items) / max(1, n)
+        fallback_cnt = sum(1 for r in items if r.fallback_used)
         summaries.append(
             {
                 "planner": name,
@@ -472,25 +605,47 @@ def summarize_results(results: list[ScenarioResult]) -> list[dict[str, Any]]:
                 "collisions": collided_cnt,
                 "min_clearance_worst_m": worst_clr,
                 "min_clearance_mean_m": mean_clr,
+                "avg_path_length_m": avg_path_len,
+                "avg_traj_length_m": avg_traj_len,
+                "path_max_curvature_worst": max_k_worst,
+                "path_max_curvature_mean": max_k_mean,
                 "avg_time_ms": avg_ms,
+                "avg_smooth_time_ms": avg_smooth_ms,
                 "smoothness_rad_s2": smoothness,
+                "fallback_count": fallback_cnt,
             }
         )
     return summaries
 
 
 def run_benchmark() -> tuple[list[ScenarioResult], list[dict[str, Any]]]:
-    """执行完整对比基准并返回逐场景明细与聚合汇总。"""
+    """执行完整三组对比基准（Pure Pursuit / DWA 原始折线 / Smoothed + DWA）并返回结果。"""
     scenarios = build_default_scenarios()
+    costmaps = _build_static_costmap_cache(scenarios)
+    smoother = PathSmoother(DEFAULT_SMOOTHER_CFG)
     results: list[ScenarioResult] = []
     for scenario in scenarios:
+        static_cm = costmaps[scenario.costmap_id]
+        smooth_res = smoother.smooth(
+            scenario.path,
+            costmap=static_cm,
+            obstacles=list(scenario.static_obstacles) if scenario.static_obstacles else None,
+        )
         # 每个场景重新实例化规划器，避免内部转向偏好状态跨场景串扰
-        planners = [
-            ("Pure Pursuit", PurePursuitAdapter()),
-            ("DWA", DWALocalPlanner(DWAConfig())),
-        ]
-        for name, planner in planners:
-            results.append(run_scenario(name, planner, scenario))
+        results.append(run_scenario("Pure Pursuit", PurePursuitAdapter(), scenario))
+        results.append(run_scenario("DWA", DWALocalPlanner(DWAConfig()), scenario))
+        results.append(
+            run_scenario(
+                "Smoothed + DWA",
+                DWALocalPlanner(DWAConfig()),
+                scenario,
+                active_path=smooth_res.path,
+                costmap=static_cm,
+                smooth_time_ms=smooth_res.elapsed_ms,
+                smooth_status=smooth_res.status,
+                fallback_used=smooth_res.fallback_used,
+            )
+        )
     return results, summarize_results(results)
 
 
@@ -500,66 +655,111 @@ def format_markdown_tables(
 ) -> str:
     """将对比结果格式化为清爽易读的 Markdown 表格。"""
     lines: list[str] = []
-    lines.append("### 汇总对比表（Pure Pursuit vs DWA）")
+    lines.append("### 汇总对比表（Pure Pursuit vs 原始折线 + DWA vs 膨胀层平滑路径 + DWA）")
     lines.append("")
     lines.append(
-        "| 规划器 | 到达率 | 无碰撞到达率 | 碰撞场景数 | 最小障碍距离(全局最差/均值, m) | 平均耗时(ms) | 轨迹平滑度(rad/s², 越小越平) |"
+        "| 方案 | 到达率 | 无碰撞到达率 | 均值路径长(m) | 参考最大曲率(均值/最差, 1/m) | 最小安全裕度(最差/均值, m) | 平滑耗时(ms) | 单拍耗时(ms) | 角速度平滑度(rad/s²) |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for s in summaries:
         lines.append(
             f"| {s['planner']} "
             f"| {s['arrival_rate_pct']:.1f}% ({s['reached']}/{s['scenarios']}) "
             f"| {s['safe_arrival_rate_pct']:.1f}% ({s['safe_reached']}/{s['scenarios']}) "
-            f"| {s['collisions']}/{s['scenarios']} "
+            f"| {s['avg_path_length_m']:.3f} "
+            f"| {s['path_max_curvature_mean']:.3f} / {s['path_max_curvature_worst']:.3f} "
             f"| {s['min_clearance_worst_m']:+.3f} / {s['min_clearance_mean_m']:+.3f} "
+            f"| {s['avg_smooth_time_ms']:.2f} "
             f"| {s['avg_time_ms']:.3f} "
             f"| {s['smoothness_rad_s2']:.3f} |"
         )
 
     lines.append("")
-    lines.append("### 分场景明细")
+    lines.append("### 分场景明细（重点对比：原始折线 + DWA vs 膨胀层平滑路径 + DWA）")
     lines.append("")
     lines.append(
-        "| 场景 | 规划器 | 到达 | 碰撞 | 最小障碍距离(m) | 平均耗时(ms) | 平滑度(rad/s²) | 用时(s) |"
+        "| 场景 | 方案 | 路径总长(m) | 最大曲率(1/m) | 最小安全裕度(m) | 到达 | 碰撞 | 平滑耗时(ms) | 单拍耗时(ms) | 状态 |"
     )
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for r in results:
         reached_txt = "是" if r.reached else "否"
         collided_txt = "是" if r.collided else "否"
         lines.append(
-            f"| {r.scenario} | {r.planner} | {reached_txt} | {collided_txt} "
-            f"| {r.min_clearance_m:+.3f} | {r.avg_time_ms:.3f} | {r.smoothness_rad_s2:.3f} | {r.sim_time_s:.1f} |"
+            f"| {r.scenario} | {r.planner} "
+            f"| {r.path_length_m:.3f} | {r.path_max_curvature:.3f} | {r.min_clearance_m:+.3f} "
+            f"| {reached_txt} | {collided_txt} "
+            f"| {r.smooth_time_ms:.2f} | {r.avg_time_ms:.3f} | {r.smooth_status} |"
         )
     return "\n".join(lines)
 
 
 def run_benchmark_with_traces() -> tuple[list[ScenarioResult], list[dict[str, Any]], dict[str, Any]]:
-    """执行完整对比基准并同时采集逐帧回放轨迹数据。"""
+    """执行完整三组对比基准并同时采集逐帧回放轨迹与紧凑膨胀层热力图。"""
     scenarios = build_default_scenarios()
+    costmaps = _build_static_costmap_cache(scenarios)
+    smoother = PathSmoother(DEFAULT_SMOOTHER_CFG)
     results: list[ScenarioResult] = []
     payload_scenarios: list[dict[str, Any]] = []
 
     for scenario in scenarios:
-        # 每个场景重新实例化规划器，确保内部状态互不串扰
-        planners = [
-            ("Pure Pursuit", PurePursuitAdapter()),
-            ("DWA", DWALocalPlanner(DWAConfig())),
-        ]
+        static_cm = costmaps[scenario.costmap_id]
+        smooth_res = smoother.smooth(
+            scenario.path,
+            costmap=static_cm,
+            obstacles=list(scenario.static_obstacles) if scenario.static_obstacles else None,
+        )
         runs: dict[str, dict[str, Any]] = {}
-        for name, planner in planners:
-            res, trace = run_scenario(name, planner, scenario, record_trace=True)
+        entries = [
+            ("Pure Pursuit", PurePursuitAdapter(), scenario.path, None, 0.0, "RAW", False),
+            ("DWA", DWALocalPlanner(DWAConfig()), scenario.path, None, 0.0, "RAW", False),
+            (
+                "Smoothed + DWA",
+                DWALocalPlanner(DWAConfig()),
+                smooth_res.path,
+                static_cm,
+                smooth_res.elapsed_ms,
+                smooth_res.status,
+                smooth_res.fallback_used,
+            ),
+        ]
+        for name, planner, ref_path, cm, sm_ms, sm_st, fb in entries:
+            res, trace = run_scenario(
+                name,
+                planner,
+                scenario,
+                active_path=ref_path,
+                costmap=cm,
+                smooth_time_ms=sm_ms,
+                smooth_status=sm_st,
+                fallback_used=fb,
+                record_trace=True,
+            )
             results.append(res)
             runs[name] = trace
         payload_scenarios.append({
             "name": scenario.name,
             "description": scenario.description,
             "path": [[round(px, 3), round(py, 3)] for px, py in scenario.path],
+            "smoothed_path": [[round(px, 3), round(py, 3)] for px, py in smooth_res.path],
+            "smooth_meta": {
+                "status": smooth_res.status,
+                "fallback_used": smooth_res.fallback_used,
+                "elapsed_ms": round(smooth_res.elapsed_ms, 3),
+                "before_length_m": round(smooth_res.before_metrics.length_m, 3),
+                "after_length_m": round(smooth_res.after_metrics.length_m, 3),
+                "before_max_k": round(smooth_res.before_metrics.max_curvature, 3),
+                "after_max_k": round(smooth_res.after_metrics.max_curvature, 3),
+            },
+            "costmap_id": scenario.costmap_id,
             "goal": [round(scenario.path[-1][0], 3), round(scenario.path[-1][1], 3)],
             "runs": runs,
         })
 
     summaries = summarize_results(results)
+    payload_costmaps = {
+        cid: _downsample_costmap_for_viewer(cm, factor=4)
+        for cid, cm in costmaps.items()
+    }
     payload = {
         "meta": {
             "room_half": ROOM_HALF,
@@ -567,8 +767,12 @@ def run_benchmark_with_traces() -> tuple[list[ScenarioResult], list[dict[str, An
             "safety_margin": DWAConfig().safety_margin,
             "goal_tol": GOAL_TOL,
             "dt": DT,
+            "inflation_radius": DEFAULT_INFLATION_CFG.inflation_radius,
+            "cost_scaling_factor": DEFAULT_INFLATION_CFG.cost_scaling_factor,
+            "planners": ["Pure Pursuit", "DWA", "Smoothed + DWA"],
         },
         "walls": [[round(v, 3) for v in box] for box in ROOM_WALL_BOXES],
+        "costmaps": payload_costmaps,
         "summaries": summaries,
         "scenarios": payload_scenarios,
     }

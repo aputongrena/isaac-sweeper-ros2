@@ -105,14 +105,80 @@ class TrajectoryScore:
     min_clearance: float    # 轨迹全程最小障碍物表面净距（m）
 
 
+@dataclass(frozen=True)
+class InflationConfig:
+    """代价地图指数衰减膨胀层配置（参数与代价语义严格对齐 Nav2 Inflation Layer）。
+
+    代价值分段定义（以 lethal_cost=100、inscribed_cost=99 为例）：
+    - 欧氏距离 d == 0：致死占据 lethal_cost（100.0）
+    - 0 < d <= robot_radius：内切圆膨胀区 inscribed_cost（99.0，车体中心进入即必撞）
+    - robot_radius < d <= inflation_radius：指数衰减软代价
+      inscribed_cost * exp(-cost_scaling_factor * (d - robot_radius))
+      （钳位至严格小于 inscribed_cost，避免与内切圆混淆）
+    - d > inflation_radius：保持自由 0.0
+    """
+
+    robot_radius: float = 0.17         # m，机器人内切圆半径（Nav2 inscribed_radius）
+    inflation_radius: float = 0.55     # m，最大膨胀半径（需 >= robot_radius）
+    cost_scaling_factor: float = 5.0   # 1/m，指数衰减速率（越大衰减越快）
+    inscribed_cost: float | None = None  # 可选：内切圆代价值；默认为 lethal_cost - 1.0
+    inflate_unknown: bool = False      # 是否覆盖未知区域（原始值 < 0 的栅格）
+
+
+def _validate_inflation_config(cfg: InflationConfig, lethal_cost: float) -> float:
+    """校验膨胀层配置合法性并返回最终采用的内切圆代价值 inscribed_cost。"""
+    nums = (cfg.robot_radius, cfg.inflation_radius, cfg.cost_scaling_factor)
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in nums):
+        raise ValueError("InflationConfig 数值参数必须为有限实数")
+    if cfg.robot_radius < 0.0:
+        raise ValueError("InflationConfig.robot_radius 不能为负数")
+    if cfg.inflation_radius < 0.0 or cfg.inflation_radius < cfg.robot_radius:
+        raise ValueError("InflationConfig.inflation_radius 必须大于等于 robot_radius")
+    if cfg.cost_scaling_factor <= 0.0:
+        raise ValueError("InflationConfig.cost_scaling_factor 必须大于 0")
+    if lethal_cost <= 0.0 or not math.isfinite(lethal_cost):
+        raise ValueError("Costmap2D.lethal_cost 必须为大于 0 的有限实数")
+
+    if cfg.inscribed_cost is None:
+        inscribed = lethal_cost - 1.0 if lethal_cost > 1.0 else lethal_cost * 0.99
+    else:
+        if isinstance(cfg.inscribed_cost, bool) or not math.isfinite(cfg.inscribed_cost):
+            raise ValueError("InflationConfig.inscribed_cost 必须为有限实数")
+        inscribed = float(cfg.inscribed_cost)
+    if inscribed <= 0.0 or inscribed >= lethal_cost:
+        raise ValueError("InflationConfig.inscribed_cost 必须严格位于 (0, lethal_cost) 区间内")
+    return inscribed
+
+
+def _compute_inflation_cost_value(
+    dist_m: float,
+    robot_radius: float,
+    inflation_radius: float,
+    cost_scaling_factor: float,
+    lethal_cost: float,
+    inscribed_cost: float,
+) -> float:
+    """按 Nav2 指数衰减公式计算距最近致死格 dist_m（m）处的膨胀代价。"""
+    if dist_m <= 1e-12:
+        return lethal_cost
+    if dist_m <= robot_radius + 1e-12:
+        return inscribed_cost
+    if dist_m > inflation_radius + 1e-12:
+        return 0.0
+    decayed = inscribed_cost * math.exp(-cost_scaling_factor * (dist_m - robot_radius))
+    # 确保严格低于内切圆代价值，避免浮点边界误判为内切碰撞区
+    upper = max(0.0, inscribed_cost - 1e-6)
+    return _clamp(decayed, 0.0, upper)
+
+
 class Costmap2D:
     """2D 占据栅格与膨胀代价图轻量封装（兼容 numpy 数组或嵌套 list）。
 
     约定与 src/nav_planner_node.py 完全一致：
     - 索引顺序为 data[j][i]（行 j 对应 Y 轴，列 i 对应 X 轴）
     - 世界坐标到栅格索引使用 math.floor((coord - origin) / resolution)
-    - 代价语义：>= lethal_cost 视为致死占据；(0, lethal_cost) 为膨胀软代价；
-      0 为自由；< 0 为未知区域。
+    - 代价语义：>= lethal_cost 视为致死占据；[inscribed_cost, lethal_cost) 为内切圆碰撞区；
+      (0, inscribed_cost) 为指数衰减膨胀软代价；0 为自由；< 0 为未知区域。
     """
 
     def __init__(
@@ -124,6 +190,10 @@ class Costmap2D:
         lethal_cost: float = 100.0,
         soft_cost_scale: float = 100.0,
         unknown_cost: float = 15.0,
+        *,
+        inscribed_cost: float | None = None,
+        inflation_config: InflationConfig | None = None,
+        distance_grid: list[list[float]] | None = None,
     ) -> None:
         if (
             not math.isfinite(resolution)
@@ -137,13 +207,21 @@ class Costmap2D:
             raise ValueError("Costmap2D 坐标原点、分辨率与代价阈值必须为合法有限数值")
         self.data = data
         self.height = len(data)
-        self.width = len(data[0]) if self.height > 0 else 0
+        self.width = max((len(row) for row in data), default=0) if self.height > 0 else 0
         self.origin_x = float(origin_x)
         self.origin_y = float(origin_y)
         self.resolution = float(resolution)
         self.lethal_cost = float(lethal_cost)
         self.soft_cost_scale = max(1.0, float(soft_cost_scale))
         self.unknown_cost = float(unknown_cost)
+        if inscribed_cost is not None:
+            if isinstance(inscribed_cost, bool) or not math.isfinite(inscribed_cost):
+                raise ValueError("Costmap2D.inscribed_cost 必须为有限实数")
+            self.inscribed_cost = float(inscribed_cost)
+        else:
+            self.inscribed_cost = self.lethal_cost - 1.0 if self.lethal_cost > 1.0 else self.lethal_cost * 0.99
+        self.inflation_config = inflation_config
+        self._distance_grid = distance_grid
 
     def world_to_cell(self, x: float, y: float) -> tuple[int, int] | None:
         """将世界坐标 (x, y) 转为栅格索引 (i, j)，越界或非法值返回 None。"""
@@ -190,6 +268,245 @@ class Costmap2D:
     def is_lethal(self, x: float, y: float) -> bool:
         """判断世界坐标 (x, y) 是否落入致死障碍或地图边界外。"""
         return self.get_cost(x, y) >= self.lethal_cost
+
+    def is_inscribed(self, x: float, y: float) -> bool:
+        """判断世界坐标 (x, y) 是否落入致死障碍、内切圆碰撞区或地图边界外。"""
+        return self.get_cost(x, y) >= self.inscribed_cost
+
+    def distance_to_lethal(self, x: float, y: float) -> float:
+        """查询世界坐标 (x, y) 到最近致死格的欧氏距离（m）。
+
+        经 apply_inflation 生成的代价图会返回精确欧氏距离（超出膨胀半径返回 inf，
+        越界或致死格返回 0.0）；未膨胀地图则退化为致死返回 0.0、非致死返回 inf。
+        """
+        cell = self.world_to_cell(x, y)
+        if cell is None:
+            return 0.0
+        i, j = cell
+        if self._distance_grid is not None:
+            if 0 <= j < len(self._distance_grid) and 0 <= i < len(self._distance_grid[j]):
+                return self._distance_grid[j][i]
+            return 0.0
+        return 0.0 if self.is_lethal(x, y) else math.inf
+
+    def get_inflation_info(self) -> dict[str, Any]:
+        """返回当前代价图膨胀层配置摘要，便于日志与调试核对。"""
+        cfg = self.inflation_config
+        return {
+            "inflated": cfg is not None,
+            "robot_radius": cfg.robot_radius if cfg is not None else None,
+            "inflation_radius": cfg.inflation_radius if cfg is not None else None,
+            "cost_scaling_factor": cfg.cost_scaling_factor if cfg is not None else None,
+            "inscribed_cost": self.inscribed_cost,
+            "lethal_cost": self.lethal_cost,
+            "resolution": self.resolution,
+        }
+
+    def apply_inflation(
+        self,
+        config: InflationConfig | None = None,
+        *,
+        robot_radius: float | None = None,
+        inflation_radius: float | None = None,
+        cost_scaling_factor: float | None = None,
+        inscribed_cost: float | None = None,
+        inflate_unknown: bool | None = None,
+    ) -> "Costmap2D":
+        """返回叠加了标准指数衰减膨胀层的新 Costmap2D 实例（不修改原图数据）。
+
+        实现方式：类比“以墙壁边缘为圆心往外刷渐变警戒圈”。
+        先筛出所有边界致死格（跳过 4 邻域全为致死的实心内部格，数学上对非致死格
+        欧氏最近距离完全等价），再用预计算的圆形相对偏移掩膜计算各栅格到最近致死格
+        的欧氏距离，最后按 Nav2 指数衰减公式映射到 [0, lethal_cost]。
+        """
+        base = config if config is not None else InflationConfig()
+        eff_cfg = InflationConfig(
+            robot_radius=base.robot_radius if robot_radius is None else robot_radius,
+            inflation_radius=base.inflation_radius if inflation_radius is None else inflation_radius,
+            cost_scaling_factor=(
+                base.cost_scaling_factor if cost_scaling_factor is None else cost_scaling_factor
+            ),
+            inscribed_cost=base.inscribed_cost if inscribed_cost is None else inscribed_cost,
+            inflate_unknown=base.inflate_unknown if inflate_unknown is None else inflate_unknown,
+        )
+        eff_inscribed = _validate_inflation_config(eff_cfg, self.lethal_cost)
+
+        h = self.height
+        w = self.width
+        if h == 0 or w == 0:
+            return Costmap2D(
+                [],
+                origin_x=self.origin_x,
+                origin_y=self.origin_y,
+                resolution=self.resolution,
+                lethal_cost=self.lethal_cost,
+                soft_cost_scale=self.soft_cost_scale,
+                unknown_cost=self.unknown_cost,
+                inscribed_cost=eff_inscribed,
+                inflation_config=eff_cfg,
+                distance_grid=[],
+            )
+
+        # 规整输入栅格：处理锯齿行、NaN/非法值（与 get_cost 语义一致，视为致死）与未知格(<0)
+        base_grid: list[list[float]] = []
+        lethal_mask: list[list[bool]] = []
+        for j in range(h):
+            src_row = self.data[j]
+            row_len = len(src_row)
+            val_row: list[float] = []
+            l_row: list[bool] = []
+            for i in range(w):
+                if i >= row_len:
+                    raw = self.lethal_cost
+                else:
+                    try:
+                        raw = float(src_row[i])
+                    except (TypeError, ValueError):
+                        raw = self.lethal_cost
+                    if not math.isfinite(raw):
+                        raw = self.lethal_cost
+                val_row.append(raw)
+                l_row.append(raw >= self.lethal_cost)
+            base_grid.append(val_row)
+            lethal_mask.append(l_row)
+
+        # 预计算圆形膨胀掩膜：(di, dj, dist_m, cost_val)
+        r_cells = int(math.ceil(eff_cfg.inflation_radius / self.resolution))
+        r_m = eff_cfg.inflation_radius
+        offsets: list[tuple[int, int, float, float]] = []
+        for dj in range(-r_cells, r_cells + 1):
+            for di in range(-r_cells, r_cells + 1):
+                if di == 0 and dj == 0:
+                    continue
+                dist_m = math.hypot(di, dj) * self.resolution
+                if dist_m <= r_m + 1e-12:
+                    c_val = _compute_inflation_cost_value(
+                        dist_m,
+                        eff_cfg.robot_radius,
+                        eff_cfg.inflation_radius,
+                        eff_cfg.cost_scaling_factor,
+                        self.lethal_cost,
+                        eff_inscribed,
+                    )
+                    if c_val > 0.0:
+                        offsets.append((di, dj, dist_m, c_val))
+
+        # 收集边界致死格种子（4 邻域全致死的实心内部格无需重复广播）
+        dist_grid = [[0.0 if lethal_mask[j][i] else math.inf for i in range(w)] for j in range(h)]
+        out_grid = [row[:] for row in base_grid]
+        for j in range(h):
+            l_row = lethal_mask[j]
+            for i in range(w):
+                if not l_row[i]:
+                    continue
+                if (
+                    0 < i < w - 1
+                    and 0 < j < h - 1
+                    and l_row[i - 1]
+                    and l_row[i + 1]
+                    and lethal_mask[j - 1][i]
+                    and lethal_mask[j + 1][i]
+                ):
+                    continue
+                for di, dj, dist_m, c_val in offsets:
+                    ni = i + di
+                    nj = j + dj
+                    if 0 <= ni < w and 0 <= nj < h:
+                        if lethal_mask[nj][ni]:
+                            continue
+                        orig_val = base_grid[nj][ni]
+                        if orig_val < 0.0 and not eff_cfg.inflate_unknown:
+                            continue
+                        if dist_m < dist_grid[nj][ni]:
+                            dist_grid[nj][ni] = dist_m
+                        if c_val > out_grid[nj][ni]:
+                            out_grid[nj][ni] = c_val
+
+        return Costmap2D(
+            out_grid,
+            origin_x=self.origin_x,
+            origin_y=self.origin_y,
+            resolution=self.resolution,
+            lethal_cost=self.lethal_cost,
+            soft_cost_scale=self.soft_cost_scale,
+            unknown_cost=self.unknown_cost,
+            inscribed_cost=eff_inscribed,
+            inflation_config=eff_cfg,
+            distance_grid=dist_grid,
+        )
+
+    @classmethod
+    def from_obstacles(
+        cls,
+        obstacles: Any,
+        *,
+        width: int = 160,
+        height: int = 160,
+        origin_x: float = DEFAULT_ORIGIN_X,
+        origin_y: float = DEFAULT_ORIGIN_Y,
+        resolution: float = DEFAULT_RES,
+        lethal_cost: float = 100.0,
+        soft_cost_scale: float = 100.0,
+        unknown_cost: float = 15.0,
+        inflation: InflationConfig | None = None,
+    ) -> "Costmap2D":
+        """从几何障碍列表（点 / 圆 / AABB 盒）光栅化构建占据栅格，可选直接叠加膨胀层。"""
+        if isinstance(width, bool) or isinstance(height, bool) or width < 0 or height < 0:
+            raise ValueError("Costmap2D.from_obstacles 的宽高必须为非负整数")
+        if not math.isfinite(resolution) or resolution <= 0.0:
+            raise ValueError("Costmap2D.from_obstacles 的分辨率必须大于 0")
+        grid = [[0.0 for _ in range(int(width))] for _ in range(int(height))]
+        points, circles, boxes = _parse_obstacles(obstacles)
+        w = int(width)
+        h = int(height)
+        half_res = resolution * 0.5
+
+        # 点障碍直接占据所在栅格
+        for ox, oy in points:
+            i = math.floor((ox - origin_x) / resolution)
+            j = math.floor((oy - origin_y) / resolution)
+            if 0 <= i < w and 0 <= j < h:
+                grid[j][i] = lethal_cost
+
+        # 圆障碍按包围盒局部遍历光栅化
+        for ox, oy, rad in circles:
+            i_min = max(0, math.floor((ox - rad - origin_x) / resolution))
+            i_max = min(w - 1, math.floor((ox + rad - origin_x) / resolution))
+            j_min = max(0, math.floor((oy - rad - origin_y) / resolution))
+            j_max = min(h - 1, math.floor((oy + rad - origin_y) / resolution))
+            r_eff = rad + half_res * 0.5
+            r_eff2 = r_eff * r_eff
+            for j in range(j_min, j_max + 1):
+                wy = origin_y + (j + 0.5) * resolution
+                dy = wy - oy
+                for i in range(i_min, i_max + 1):
+                    wx = origin_x + (i + 0.5) * resolution
+                    dx = wx - ox
+                    if dx * dx + dy * dy <= r_eff2:
+                        grid[j][i] = lethal_cost
+
+        # AABB 盒障碍按包围盒范围直接标记致死
+        for x0, x1, y0, y1 in boxes:
+            i_min = max(0, math.floor((x0 - origin_x) / resolution))
+            i_max = min(w - 1, math.floor((x1 - origin_x) / resolution))
+            j_min = max(0, math.floor((y0 - origin_y) / resolution))
+            j_max = min(h - 1, math.floor((y1 - origin_y) / resolution))
+            for j in range(j_min, j_max + 1):
+                for i in range(i_min, i_max + 1):
+                    grid[j][i] = lethal_cost
+
+        base_cm = cls(
+            grid,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            resolution=resolution,
+            lethal_cost=lethal_cost,
+            soft_cost_scale=soft_cost_scale,
+            unknown_cost=unknown_cost,
+        )
+        if inflation is not None:
+            return base_cm.apply_inflation(inflation)
+        return base_cm
 
     def extract_obstacles(
         self,
