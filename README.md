@@ -12,9 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-271_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-308_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
-![PPO RL v4](https://img.shields.io/badge/PPO_v4-100%25_(8%2F8)_dynamic-00A3E0)
+![PPO RL v5](https://img.shields.io/badge/PPO_v5-0.326_rad%2Fs%C2%B2_%2B_CBF_Shield-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -245,6 +245,38 @@ Trained on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`, PyTorch `2.11.
 | PyTorch CUDA (`B=256`) | `0.1340` | `0.0248` | `0.0251` | `10,331,459` | `55.16` |
 | PyTorch CUDA (`B=1024`) | `0.1299` | **`0.0245`** | `0.0250` | **`41,772,512`** | `74.36` |
 
+### v5 Sim-to-Real Smooth PPO (3-Seed) + 2D CBF/TTC Safety Shield (RTX 5090 GPU 1)
+
+Trained on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`)** across **3 independent seeds (`42, 100, 2027`) × `13,762,560` env-steps (`420` updates, `B=1024`)** using purely procedural domain randomization (LiDAR noise `0.02–0.05 m`, ray dropout `5%–15%`, wheel slip `±10%–15%`, `0–2` step control delay, pedestrian velocity noise `0.03–0.08 m/s`, zero benchmark coordinates leaked) combined with **CAPS-T/S** deterministic policy smoothness regularization and a pure-NumPy sub-millisecond **2D CBF / forward TTC Safety Shield**. Raw JSON: [`docs/v5_sim2real_benchmark.json`](docs/v5_sim2real_benchmark.json) · Weights: `src/rl_ppo_weights_v5.npz` (`95,670 B` / `93.4 KB`, `seed=100`, `< 500 KB`).
+
+#### Test A: Clean 8 Dynamic Pedestrian Benchmark
+
+| Planner | Success (no hit) | Collision Rate | Mean Time (s) | Smoothness (rad/s²) | Min Clearance (worst / mean, m) | Shield Intv (%) | Latency (avg, ms) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|---:|
+| `DWA` | `12.5%` | `75.0%` | `15.18` | `0.359` | `-0.351 / -0.121` | `0.00%` | `8.459` |
+| `Smoothed + DWA` | `25.0%` | `62.5%` | `14.86` | `0.304` | `-0.363 / -0.109` | `0.00%` | `10.520` |
+| `GPU-MPPI (1024)` | `75.0%` | `25.0%` | `10.41` | `0.527` | `-0.349 / +0.158` | `0.00%` | `40.619` *(eager)* |
+| `PPO-v4` | `100.0%` | `0.0%` | `8.81` | `1.144` | `+0.054 / +0.551` | `0.00%` | `0.316` |
+| `PPO-v5 (3-seed mean±std)` | `91.7±14.4%` | `4.2±7.2%` | `9.43±1.35` | **`0.327±0.014`** | `+0.041 / +0.494` | `0.00%` | `0.310` |
+| **`PPO-v5 (best, seed=100)`** | **`100.0% (8/8)`** | **`0.0%`** | `9.05` | **`0.326`** | **`+0.230 / +0.552`** | `0.00%` | **`0.313`** |
+| **`PPO-v5 + Shield`** | **`100.0% (8/8)`** | **`0.0%`** | `9.20` | **`0.326`** | **`+0.278 / +0.546`** | **`2.17%`** | **`0.727`** |
+
+> **3-seed training summary (`1,372.2 s` total):** throughput **`30,340 ± 174 env-steps/s`**, peak VRAM **`79.39 ± 0.00 MiB`**. Held-out clean eval: **`81.12 ± 4.31%`** SR (`0.364 ± 0.013 rad/s²`); held-out harsh Sim-to-Real eval: **`77.60 ± 2.15%`** SR (`0.459 ± 0.026 rad/s²`). On clean 8 scenarios, `PPO-v5` is **3.5× smoother than `PPO-v4`** (`0.326` vs `1.144`) and **38% smoother than `GPU-MPPI`** (`0.527`), raises worst clearance **4.3×** (`+0.054 → +0.230 m`, `+0.278 m` w/ Shield), and triggers **10× fewer** shield interventions than `PPO-v4 + Shield` (`2.17%` vs `21.50%`). **NumPy ↔ CUDA parity:** `abs_diff_raw = 5.96e-8` (`batch_max = 4.77e-7`), `abs_diff_v = 0.0`, `abs_diff_w = 5.96e-8`.
+
+#### Test B: 1,000-Episode Harsh Sim-to-Real Stress Test
+
+Every episode overlays LiDAR noise `0.035 m` + `10%` ray dropout + `±12%` wheel slip + `1`-step actuation delay + `0.04 m/s` pedestrian velocity noise (both policy and shield consume noisy observations):
+
+| Planner | Success (%) | Collision (%) | Timeout (%) | Smoothness (rad/s²) | Min Clearance (P5 / mean, m) | Shield Intv (%) | Latency (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `PPO-v4` | `83.90%` | `15.60%` | `0.50%` | `0.938` | `-0.193 / +0.400` | `0.00%` | `0.292` |
+| `PPO-v5 (3-seed mean±std)` | `76.90±2.35%` | `22.03±2.35%` | `1.07±0.06%` | **`0.404±0.012`** | `-0.255 / +0.356` | `0.00%` | `0.290` |
+| `PPO-v5 (best, seed=100)` | `77.00%` | `22.00%` | `1.00%` | **`0.409`** | `-0.264 / +0.373` | `0.00%` | `0.291` |
+| **`PPO-v5 + Shield`** | **`83.40%`** | **`13.00%`** | `3.60%` | **`0.433`** | `-0.234 / +0.406` | **`11.72%`** | `0.746` |
+| `PPO-v4 + Shield` *(ablation)* | `87.40%` | `11.10%` | `1.50%` | `0.948` | `-0.201 / +0.429` | `8.87%` | `0.739` |
+
+> **Honest engineering tradeoff:** Aggressive angular-acceleration smoothing slightly trades off pure-policy reactive agility under combined `10%` dropout + `1`-step delay (`77.0%` vs `83.9%`); adding the `0.24 ms` pure-NumPy 2D CBF/TTC Safety Shield slashes `PPO-v5` collisions by **`-9.0%`** (`22.0% → 13.0%`, beating unshielded `PPO-v4` `15.6%`) while keeping smoothness at **`0.433 rad/s²`** (`2.2×` smoother than `v4`).
+
 ## Repository Structure
 
 ```text
@@ -262,20 +294,25 @@ isaac-sweeper-ros2/
 │   ├── nav_v3_report.md             # v3.2 measured acceptance report (Chinese)
 │   ├── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
 │   ├── v3_gpu_benchmark.json        # Measured RTX 5090 GPU 1 v3 dynamic & throughput JSON
-│   └── v4_rl_ppo_benchmark.json     # Measured RTX 5090 GPU 1 v4 4-way & PPO inference JSON
+│   ├── v4_rl_ppo_benchmark.json     # Measured RTX 5090 GPU 1 v4 4-way & PPO inference JSON
+│   └── v5_sim2real_benchmark.json   # Measured RTX 5090 GPU 1 v5 3-seed & 1,000-ep stress JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 dynamic pedestrian & RTX 5090 CUDA Graph benchmark
 │   ├── benchmark_planners.py        # 6-scenario Pure Pursuit / DWA / Smoothed+DWA benchmark
 │   ├── benchmark_ppo_v4.py          # v4 4-way benchmark (DWA/SmDWA/MPPI/PPO) & GPU timing
+│   ├── benchmark_sim2real_v5.py     # v5 clean 8-scene & 1,000-ep Sim-to-Real stress bench
 │   ├── benchmark_viewer.py          # Generator for docs/dwa_benchmark_viewer.html
 │   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D (inflation)
 │   ├── dynamic_obstacles.py         # Constant-velocity & ping-pong moving pedestrian models
 │   ├── mppi_controller.py           # Vectorized GPU-MPPI (PyTorch CUDA) + NumPy CPU fallback
 │   ├── path_smoother.py             # Gradient / cubic-spline / hybrid smoother with safe fallback
 │   ├── rl_ppo_env.py                # GPU-vectorized 2D dynamic avoidance RL env (B=1024, CUDA)
-│   ├── rl_ppo_policy.py             # Pure-NumPy v4 PPO inference policy (zero PyTorch deps)
-│   ├── rl_ppo_weights_v4.npz        # Lightweight exported actor weights (93.2 KB, < 500 KB)
-│   ├── train_ppo_v4.py              # PyTorch CUDA PPO trainer (.pt saved outside Git)
+│   ├── rl_ppo_policy.py             # Pure-NumPy v4/v5 PPO inference policy (zero PyTorch deps)
+│   ├── rl_ppo_weights_v4.npz        # Lightweight exported v4 actor weights (93.2 KB, < 500 KB)
+│   ├── rl_ppo_weights_v5.npz        # Lightweight exported v5 actor weights (93.4 KB, < 500 KB)
+│   ├── safety_shield.py             # Pure-NumPy sub-ms 2D CBF / forward TTC safety filter
+│   ├── train_ppo_v4.py              # PyTorch CUDA PPO v4 trainer (.pt saved outside Git)
+│   ├── train_ppo_v5.py              # PyTorch CUDA 3-seed CAPS-PPO Sim-to-Real v5 trainer
 │   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
 │   ├── ros2_preload.py              # RTLD_GLOBAL preload of bundled ROS2 Humble .so libs
 │   ├── ros_nav_sim.py               # Process A (v3.2): PhysX + LiDAR + fixed gimbal HUD
@@ -294,6 +331,7 @@ isaac-sweeper-ros2/
 │   ├── test_nav_planner.py          # Grid, Log-Odds, costmap, A*, fallback, Pure Pursuit tests
 │   ├── test_path_smoother.py        # Inflation decay, smoother & collision-safe fallback tests
 │   ├── test_rl_ppo_policy.py        # Pure-NumPy PPO weights, obs rotation, bounds & parity tests
+│   ├── test_v5_sim2real_shield.py   # Safety shield, smoothness, perturbation & v5 parity tests
 │   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
 ├── LICENSE                          # MIT License
 ├── README.md                        # English documentation (this file)

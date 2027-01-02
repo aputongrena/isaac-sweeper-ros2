@@ -12,9 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-271_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-308_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
-![PPO RL v4](https://img.shields.io/badge/PPO_v4-100%25_(8%2F8)_dynamic-00A3E0)
+![PPO RL v5](https://img.shields.io/badge/PPO_v5-0.326_rad%2Fs%C2%B2_%2B_CBF_Shield-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -245,6 +245,38 @@ flowchart LR
 | PyTorch CUDA（`B=256`） | `0.1340` | `0.0248` | `0.0251` | `10,331,459` | `55.16` |
 | PyTorch CUDA（`B=1024`） | `0.1299` | **`0.0245`** | `0.0250` | **`41,772,512`** | `74.36` |
 
+### v5 3 种子 Sim-to-Real 平滑 PPO + 轻量 2D CBF/TTC 安全护盾（RTX 5090 GPU 1）
+
+在 **`lab5090` RTX 5090 GPU 1（`CUDA_VISIBLE_DEVICES=1`）** 上使用 **3 个独立随机种子（`42, 100, 2027`）× `13,762,560` env-steps（`420` 轮，`B=1024`）** 训练。环境完全基于程序化域随机化并注入 Sim-to-Real 物理扰动（激光噪声 `0.02–0.05 m`、丢点 `5%–15%`、轮速打滑 `±10%–15%`、`0–2` 拍控制延迟、行人速度观测噪声 `0.03–0.08 m/s`，绝不泄漏 8 个基准场景坐标），同时结合 **CAPS-T/S** 确定性平滑正则与纯 NumPy 亚毫秒级 **2D CBF / 前向 TTC 安全护盾**。原始数据：[`docs/v5_sim2real_benchmark.json`](docs/v5_sim2real_benchmark.json) · 权重：`src/rl_ppo_weights_v5.npz`（`95,670 B` / `93.4 KB`，`seed=100`，`< 500 KB`）。
+
+#### 测试 A：干净 8 动态行人基准
+
+| 方案 | 成功率（无碰） | 碰撞率 | 到达时间(s) | 平滑度(rad/s²) | 最小净距（最差/均值, m） | 护盾介入率 | 单拍耗时(ms) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|---:|
+| `DWA` | `12.5%` | `75.0%` | `15.18` | `0.359` | `-0.351 / -0.121` | `0.00%` | `8.459` |
+| `Smoothed + DWA` | `25.0%` | `62.5%` | `14.86` | `0.304` | `-0.363 / -0.109` | `0.00%` | `10.520` |
+| `GPU-MPPI (1024)` | `75.0%` | `25.0%` | `10.41` | `0.527` | `-0.349 / +0.158` | `0.00%` | `40.619` *(eager)* |
+| `PPO-v4` | `100.0%` | `0.0%` | `8.81` | `1.144` | `+0.054 / +0.551` | `0.00%` | `0.316` |
+| `PPO-v5 (3-seed mean±std)` | `91.7±14.4%` | `4.2±7.2%` | `9.43±1.35` | **`0.327±0.014`** | `+0.041 / +0.494` | `0.00%` | `0.310` |
+| **`PPO-v5 (best, seed=100)`** | **`100.0% (8/8)`** | **`0.0%`** | `9.05` | **`0.326`** | **`+0.230 / +0.552`** | `0.00%` | **`0.313`** |
+| **`PPO-v5 + Shield`** | **`100.0% (8/8)`** | **`0.0%`** | `9.20` | **`0.326`** | **`+0.278 / +0.546`** | **`2.17%`** | **`0.727`** |
+
+> **3 种子训练汇总（总耗时 `1,372.2 s`）：** 吞吐 **`30,340 ± 174 env-steps/s`**，峰值显存 **`79.39 ± 0.00 MiB`**。留出干净验证集成功率 **`81.12 ± 4.31%`**（平滑度 `0.364 ± 0.013 rad/s²`）；严苛扰动验证集 **`77.60 ± 2.15%`**（`0.459 ± 0.026 rad/s²`）。在 8 场景上 `PPO-v5` 比 `PPO-v4` **平滑 3.5 倍**（`0.326` vs `1.144`）、优于 `GPU-MPPI`（`0.527`），最差净距提升 **4.3 倍**（`+0.054 → +0.230 m`，加护盾达 **`+0.278 m`**），护盾介入率仅 **`2.17%`**（同条件 `PPO-v4` 为 `21.50%`，少 **10 倍**）。**NumPy ↔ CUDA 一致性：** `abs_diff_raw = 5.96e-8`（批量最大 `4.77e-7`），`abs_diff_v = 0.0`，`abs_diff_w = 5.96e-8`。
+
+#### 测试 B：1,000 局严苛 Sim-to-Real 扰动压测
+
+每局同时叠加 `0.035 m` 激光噪声 + `10%` 随机丢点 + `±12%` 轮速打滑 + `1` 拍控制延迟 + `0.04 m/s` 行人速度观测噪声（策略与护盾共用同一含噪观测，无真值偷看）：
+
+| 方案 | 成功率(%) | 碰撞率(%) | 超时率(%) | 平滑度(rad/s²) | 最小净距（P5 / 均值, m） | 护盾介入率 | 单拍耗时(ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `PPO-v4` | `83.90%` | `15.60%` | `0.50%` | `0.938` | `-0.193 / +0.400` | `0.00%` | `0.292` |
+| `PPO-v5 (3-seed mean±std)` | `76.90±2.35%` | `22.03±2.35%` | `1.07±0.06%` | **`0.404±0.012`** | `-0.255 / +0.356` | `0.00%` | `0.290` |
+| `PPO-v5 (best, seed=100)` | `77.00%` | `22.00%` | `1.00%` | **`0.409`** | `-0.264 / +0.373` | `0.00%` | `0.291` |
+| **`PPO-v5 + Shield`** | **`83.40%`** | **`13.00%`** | `3.60%` | **`0.433`** | `-0.234 / +0.406` | **`11.72%`** | `0.746` |
+| `PPO-v4 + Shield` *(对照消融)* | `87.40%` | `11.10%` | `1.50%` | `0.948` | `-0.201 / +0.429` | `8.87%` | `0.739` |
+
+> **如实权衡：** 强平滑约束在突发丢点 + 1 拍延迟下略微降低了裸策略的激进闪避率（`77.0%` vs `83.9%`）；包裹仅 `0.24 ms` 的纯 NumPy 2D CBF/TTC 安全护盾后，`PPO-v5` 碰撞率直降 **`-9.0%`**（`22.0% → 13.0%`，优于裸 `PPO-v4` 的 `15.6%`），同时维持 **`0.433 rad/s²`** 高平滑度（比 `v4` 平滑 **2.2 倍**）。
+
 ## 仓库目录结构
 
 ```text
@@ -262,20 +294,25 @@ isaac-sweeper-ros2/
 │   ├── nav_v3_report.md             # v3.2 实测验收报告
 │   ├── ros2_closed_loop_report.md   # v2 实测验收报告
 │   ├── v3_gpu_benchmark.json        # RTX 5090 GPU 1 v3 动态与吞吐实测数据 JSON
-│   └── v4_rl_ppo_benchmark.json     # RTX 5090 GPU 1 v4 四方同台与推理耗时实测 JSON
+│   ├── v4_rl_ppo_benchmark.json     # RTX 5090 GPU 1 v4 四方同台与推理耗时实测 JSON
+│   └── v5_sim2real_benchmark.json   # RTX 5090 GPU 1 v5 3 种子与 1,000 局扰动实测 JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 动态行人对比与 RTX 5090 CUDA Graph 吞吐基准
 │   ├── benchmark_planners.py        # 6 场景 Pure Pursuit / DWA / Smoothed+DWA 对比基准
 │   ├── benchmark_ppo_v4.py          # v4 四方同台基准（DWA/SmDWA/MPPI/PPO）与 GPU 推理测速
+│   ├── benchmark_sim2real_v5.py     # v5 干净 8 场景与 1,000 局严苛扰动压测脚本
 │   ├── benchmark_viewer.py          # docs/dwa_benchmark_viewer.html 生成器
 │   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与膨胀层 Costmap2D
 │   ├── dynamic_obstacles.py         # 恒速/往返动态行人环境建模
 │   ├── mppi_controller.py           # GPU 批量向量化 MPPI（PyTorch CUDA）+ NumPy 回退
 │   ├── path_smoother.py             # 梯度/样条/混合路径平滑器与防碰撞回退
 │   ├── rl_ppo_env.py                # GPU 向量化 2D 动态避障训练环境（B=1024，CUDA）
-│   ├── rl_ppo_policy.py             # 纯 NumPy v4 PPO 推理策略（零 PyTorch 依赖）
-│   ├── rl_ppo_weights_v4.npz        # 轻量化导出 Actor 权重（93.2 KB，< 500 KB）
-│   ├── train_ppo_v4.py              # PyTorch CUDA PPO 训练脚本（.pt 保存在仓库外）
+│   ├── rl_ppo_policy.py             # 纯 NumPy v4/v5 PPO 推理策略（零 PyTorch 依赖）
+│   ├── rl_ppo_weights_v4.npz        # 轻量化导出 v4 Actor 权重（93.2 KB，< 500 KB）
+│   ├── rl_ppo_weights_v5.npz        # 轻量化导出 v5 Actor 权重（93.4 KB，< 500 KB）
+│   ├── safety_shield.py             # 纯 NumPy 亚毫秒级 2D CBF / 前向 TTC 安全护盾
+│   ├── train_ppo_v4.py              # PyTorch CUDA PPO v4 训练脚本（.pt 保存在仓库外）
+│   ├── train_ppo_v5.py              # PyTorch CUDA 3 种子 CAPS-PPO Sim-to-Real 训练脚本
 │   ├── ros2_env.sh.example          # 脱敏环境配置模板（复制为 src/ros2_env.sh 使用）
 │   ├── ros2_preload.py              # 内置 ROS2 Humble 动态库 RTLD_GLOBAL 预加载
 │   ├── ros_nav_sim.py               # 进程 A (v3.2)：PhysX + LiDAR + 固定云台 HUD
@@ -294,6 +331,7 @@ isaac-sweeper-ros2/
 │   ├── test_nav_planner.py          # 坐标、Log-Odds、代价图、A*、逃脱回退、Pure Pursuit 测试
 │   ├── test_path_smoother.py        # 膨胀衰减、路径平滑与防碰撞回退测试
 │   ├── test_rl_ppo_policy.py        # 纯 NumPy PPO 权重、坐标旋转、边界裁剪与一致性测试
+│   ├── test_v5_sim2real_shield.py   # 安全护盾、平滑度、扰动鲁棒性与 v5 一致性测试
 │   └── test_control_and_geometry.py # 扇区测距、卡死窗口、速度限幅、回调排干与射线测试
 ├── LICENSE                          # MIT 开源协议
 ├── README.md                        # 英文主文档
