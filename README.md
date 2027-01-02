@@ -12,7 +12,8 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-182_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-248_passed_(offline)-2EA043)
+![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -50,7 +51,8 @@ Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundl
 - **Fixed-Azimuth Overhead Gimbal (v3.2):** Third-person camera sits south of the robot at fixed world azimuth with EMA smoothing (`α = 0.06`), eliminating yaw-induced cuts and wall clipping.
 - **Pure-Python DWA Local Planner & 6-Scenario Benchmark:** Zero-heavy-dependency `src/dwa_local_planner.py` aligned with `Costmap2D`, benchmarked against `Pure Pursuit` across 6 static/dynamic scenarios (`src/benchmark_planners.py`), doubling collision-free arrival rate (`33.3% → 66.7%`) with an interactive offline HTML replay viewer (`docs/dwa_benchmark_viewer.html` · **[Live Demo](https://aputongrena.github.io/demos/dwa-viewer/)**).
 - **Nav2-Style Inflation Layer + Path Smoother:** Exponential decay inflation layer on `Costmap2D` + pure-Python `src/path_smoother.py` (`gradient` / `cubic_spline` / `hybrid`) with high-density collision-safe fallback, reducing mean max curvature by **`47.8%`** and nearly doubling mean safety margin (**`+0.027 → +0.053 m`**).
-- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (182 tests, zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
+- **v3 Dynamic Pedestrians + GPU-Batched Vectorized MPPI:** Adds constant-velocity & ping-pong moving pedestrian environments (`src/dynamic_obstacles.py`) and a dual-backend MPPI sampling controller (`src/mppi_controller.py`: PyTorch CUDA `[B, K, T]` batched rollouts + pure NumPy CPU fallback with **bit-exact parity**, structured evasive anchors, and full-horizon bimodal collision guard). Benchmarked on **RTX 5090 (GPU 1)**, cutting dynamic collision rate **`75.0% → 25.0%`** and hitting **`675.3M traj-steps/s`** via CUDA Graph (`13.9×` faster than CPU NumPy at `K=4096`).
+- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (**248 passed**, 1 skipped without PyTorch; zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
 
 ---
 
@@ -185,6 +187,37 @@ Reproduce locally via `python src/benchmark_planners.py` or inspect frame-by-fra
 | `Pure Pursuit` | `100.0% (6/6)` | `33.3% (2/6)` | `4 / 6` | `-0.410 / -0.099 m` | `0.010` | `0.135` |
 | **`DWA`** | `66.7% (4/6)` | **`66.7% (4/6)`** | **`2 / 6`** | **`-0.187 / +0.027 m`** | `11.830` | `0.330` |
 
+### v3 Dynamic Pedestrians: DWA vs Smoothed + DWA vs GPU-MPPI (RTX 5090 GPU 1)
+
+Measured on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`, PyTorch `2.11.0+cu128`, CUDA `12.8`)** across 8 dynamic moving pedestrian scenarios (`constant_velocity` + `ping_pong`, causal constant-velocity prediction only — zero oracle peeking). Raw JSON: [`docs/v3_gpu_benchmark.json`](docs/v3_gpu_benchmark.json) · Bilingual interactive replay with MPPI rollout fans: **[Live Demo](https://aputongrena.github.io/demos/dwa-viewer/)**.
+
+| Planner | Success (no hit) | Arrival | Collision Rate | Mean Time (all / safe, s) | Smoothness (rad/s²) | Min Clearance (worst / mean, m) | Step Latency (avg / P95, ms) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `DWA` | `12.5% (1/8)` | `87.5% (7/8)` | `75.0% (6/8)` | `15.18 / 11.30` | `0.359` | `-0.351 / -0.121` | `8.546 / 10.805` |
+| `Smoothed + DWA` | `25.0% (2/8)` | `87.5% (7/8)` | `62.5% (5/8)` | `14.86 / 15.20` | `0.304` | `-0.363 / -0.109` | `10.438 / 13.447` |
+| `GPU-MPPI no-vel (1024)` *(ablation)* | `50.0% (4/8)` | `87.5% (7/8)` | `37.5% (3/8)` | `15.55 / 15.90` | `0.534` | `-0.347 / -0.009` | `38.376 / 38.659` |
+| **`GPU-MPPI (1024)`** | **`75.0% (6/8)`** | **`100.0% (8/8)`** | **`25.0% (2/8)`** | **`10.41 / 9.93`** | `0.527` | **`-0.349 / +0.158`** | `40.609 / 39.944` *(eager)* |
+
+> **NumPy ↔ CUDA bit-exact parity:** `numpy=[0.227737, -0.107216]` vs `cuda=[0.227737, -0.107216]` (`diff_v=0.0`, `diff_w=0.0`). Remaining 2 collisions (`ped_headon_constvel`, `crowd_weave_3ped`) stem from the non-reversing chassis limit (`v_min = 0.0`).
+
+#### RTX 5090 GPU 1 Rollout Scaling (`B=1, T=20`, CUDA Graph vs Eager vs CPU NumPy)
+
+| Rollouts (`K`) | CUDA Graph (ms) | Graph P95 (ms) | Throughput (steps/s) | traj-steps/s | Eager (ms) | CPU NumPy (ms) | Speedup (vs CPU) | Peak VRAM (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `256` | **`3.713`** | `3.686` | `269.4` | `1,379,072` | `38.01` | `8.22` | `2.2×` | `24.97` |
+| `1024` | **`3.598`** | `3.582` | `277.9` | `5,691,896` | `38.24` | `17.25` | `4.8×` | `33.95` |
+| `4096` | **`3.710`** | `3.696` | `269.5` | `22,081,048` | `38.45` | `51.68` | **`13.9×`** | `45.49` |
+
+> **Why was Eager ~38 ms flat?** Profiling showed Python eager dispatch (~700 small kernel launches per 20-step rollout) hit a host-launch wall across a 2,048× workload span; capturing the loop into a **CUDA Graph** eliminates that gap (`10.2–10.6×` speedup at `B=1`).
+
+#### Batched Multi-Environment Stress Throughput (CUDA Graph, `T=20`)
+
+| Parallel Envs (`B`) | Rollouts (`K`) | CUDA Graph (ms) | Env Throughput (steps/s) | traj-steps/s | Peak VRAM (MiB) |
+|---:|---:|---:|---:|---:|---:|
+| `256` | `256` | `4.730` | **`54,120.3`** | `277,095,744` | `138.32` |
+| `512` | `1024` | `15.527` | `32,975.5` | **`675,339,157`** | `681.08` |
+| `128` | `4096` | `15.610` | `8,199.7` | `671,721,443` | `705.25` |
+
 ## Repository Structure
 
 ```text
@@ -197,14 +230,19 @@ isaac-sweeper-ros2/
 │   └── demo_vision_perception.gif   # Separate perception render (600x338, 99 frames)
 ├── docs/
 │   ├── CODE_REVIEW.md               # Deep repository audit (P0/P1/P2 findings & patches)
-│   ├── dwa_benchmark_viewer.html    # Zero-CDN interactive DWA vs Pure Pursuit replay viewer
+│   ├── dwa_benchmark_viewer.html    # Zero-CDN bilingual interactive viewer (DWA + MPPI rollout fans)
 │   ├── dwa_local_planner_guide.md   # Chinese DWA guide, Mermaid diagrams & FAQ
 │   ├── nav_v3_report.md             # v3.2 measured acceptance report (Chinese)
-│   └── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
+│   ├── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
+│   └── v3_gpu_benchmark.json        # Measured RTX 5090 GPU 1 v3 dynamic & throughput JSON
 ├── src/
-│   ├── benchmark_planners.py        # 6-scenario Pure Pursuit vs DWA offline benchmark
+│   ├── benchmark_mppi_v3.py         # v3 dynamic pedestrian & RTX 5090 CUDA Graph benchmark
+│   ├── benchmark_planners.py        # 6-scenario Pure Pursuit / DWA / Smoothed+DWA benchmark
 │   ├── benchmark_viewer.py          # Generator for docs/dwa_benchmark_viewer.html
-│   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D
+│   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D (inflation)
+│   ├── dynamic_obstacles.py         # Constant-velocity & ping-pong moving pedestrian models
+│   ├── mppi_controller.py           # Vectorized GPU-MPPI (PyTorch CUDA) + NumPy CPU fallback
+│   ├── path_smoother.py             # Gradient / cubic-spline / hybrid smoother with safe fallback
 │   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
 │   ├── ros2_preload.py              # RTLD_GLOBAL preload of bundled ROS2 Humble .so libs
 │   ├── ros_nav_sim.py               # Process A (v3.2): PhysX + LiDAR + fixed gimbal HUD
@@ -218,7 +256,10 @@ isaac-sweeper-ros2/
 ├── tests/
 │   ├── _loader.py                   # Offline AST loader (no Isaac Sim / ROS2 required)
 │   ├── test_dwa_local_planner.py    # DWA config/costmap guards, rollout & boundary tests
+│   ├── test_dynamic_obstacles.py    # Constant-velocity, ping-pong, bounce & prediction tests
+│   ├── test_mppi_controller.py      # MPPI bounds, bimodal guard, parity & viewer v3 tests
 │   ├── test_nav_planner.py          # Grid, Log-Odds, costmap, A*, fallback, Pure Pursuit tests
+│   ├── test_path_smoother.py        # Inflation decay, smoother & collision-safe fallback tests
 │   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
 ├── LICENSE                          # MIT License
 ├── README.md                        # English documentation (this file)
@@ -264,7 +305,13 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-All 182 tests execute pure-algorithm functions from `src/` (including the original 54 AST-extracted checks plus DWA planner, inflation layer, path smoother & extreme boundary tests) without initializing `rclpy` or `SimulationApp`, and are executed automatically on every push/PR by [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+All 248 offline tests (plus 1 PyTorch parity check executed on GPU, bit-exact `0.0` diff on RTX 5090) verify pure-algorithm functions from `src/` without initializing `rclpy` or `SimulationApp`, and run automatically on every push/PR in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+```bash
+# Run v3 dynamic pedestrian benchmark (GPU CUDA or pure NumPy CPU fallback)
+CUDA_VISIBLE_DEVICES=1 python src/benchmark_mppi_v3.py --backend cuda --samples 1024
+python src/benchmark_mppi_v3.py --backend numpy --samples 256 --no-scaling
+```
 
 ### 2. Run the Full Simulation Stack
 

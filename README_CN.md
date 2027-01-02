@@ -12,7 +12,8 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-182_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-248_passed_(offline)-2EA043)
+![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -50,7 +51,8 @@
 - **固定方位角高空云台（v3.2）：** 取消跟随偏航角的机位切换，固定在机器人南侧高空并做 EMA 平滑（`α = 0.06`），无跳切、不穿墙。
 - **纯 Python DWA 局部规划器与 6 场景基准：** 零重依赖实现 `src/dwa_local_planner.py`（对齐 `Costmap2D` 接口），在 6 组静态/动态场景下与 `Pure Pursuit` 同动力学对比（`src/benchmark_planners.py`），无碰撞到达率翻倍（`33.3% → 66.7%`），配离线交互 HTML 回放器（`docs/dwa_benchmark_viewer.html` · **[在线演示](https://aputongrena.github.io/demos/dwa-viewer/)**）。
 - **Nav2 风格膨胀层 + 路径平滑器：** 为 `Costmap2D` 补充指数衰减膨胀层，新增纯 Python `src/path_smoother.py`（支持 `gradient` / `cubic_spline` / `hybrid` 与高密度防碰撞回退校验），最大曲率降 **`47.8%`**、安全裕度提升近翻倍（**`+0.027 → +0.053 m`**）。
-- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（182 项全通）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
+- **v3 动态移动行人 + GPU 批量向量化 MPPI：** 新增恒速/往返行人环境模块（`src/dynamic_obstacles.py`）与双后端 MPPI 采样控制器（`src/mppi_controller.py`：PyTorch CUDA `[B, K, T]` 批量并行采样 + 纯 NumPy CPU 回退，**数值完全一致 `diff=0.0`**，内置结构化避障锚点与全时域双峰防撞保护）。**RTX 5090 GPU 1** 实测动态碰撞率 **`75.0% → 25.0%`**，CUDA Graph 吞吐达 **`675.3M traj-steps/s`**（`K=4096` 较 CPU NumPy 提速 **`13.9×`**）。
+- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（**248 项通过**，1 项 PyTorch 校验在纯 CPU CI 自动跳过）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
 
 ---
 
@@ -185,6 +187,37 @@ flowchart LR
 | `Pure Pursuit` | `100.0% (6/6)` | `33.3% (2/6)` | `4 / 6` | `-0.410 / -0.099 m` | `0.010` | `0.135` |
 | **`DWA`** | `66.7% (4/6)` | **`66.7% (4/6)`** | **`2 / 6`** | **`-0.187 / +0.027 m`** | `11.830` | `0.330` |
 
+### v3 动态行人场景实测：DWA vs 平滑+DWA vs GPU-MPPI（RTX 5090 GPU 1）
+
+在 **`lab5090` RTX 5090 GPU 1（`CUDA_VISIBLE_DEVICES=1`，PyTorch `2.11.0+cu128`，CUDA `12.8`）** 上实测 8 个动态行人场景（恒速/往返/迎面/交叉/家具走廊；仅使用瞬时速度做因果恒速预测，无未来轨迹偷看）。原始报告：[`docs/v3_gpu_benchmark.json`](docs/v3_gpu_benchmark.json) · 双语离线交互回放（含 MPPI 采样束与动态速度箭头）：**[在线演示](https://aputongrena.github.io/demos/dwa-viewer/)**。
+
+| 方案 | 成功率（无碰到达） | 到达率 | 碰撞率 | 平均到达时间（全部/成功, s） | 平滑度 (rad/s²) | 最小净距（最差/均值, m） | 单拍耗时（均值/P95, ms） |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `DWA` | `12.5% (1/8)` | `87.5% (7/8)` | `75.0% (6/8)` | `15.18 / 11.30` | `0.359` | `-0.351 / -0.121` | `8.546 / 10.805` |
+| `Smoothed + DWA` | `25.0% (2/8)` | `87.5% (7/8)` | `62.5% (5/8)` | `14.86 / 15.20` | `0.304` | `-0.363 / -0.109` | `10.438 / 13.447` |
+| `GPU-MPPI no-vel (1024)` *(无速度消融)* | `50.0% (4/8)` | `87.5% (7/8)` | `37.5% (3/8)` | `15.55 / 15.90` | `0.534` | `-0.347 / -0.009` | `38.376 / 38.659` |
+| **`GPU-MPPI (1024)`** | **`75.0% (6/8)`** | **`100.0% (8/8)`** | **`25.0% (2/8)`** | **`10.41 / 9.93`** | `0.527` | **`-0.349 / +0.158`** | `40.609 / 39.944` *(eager)* |
+
+> **NumPy ↔ CUDA 数值一致性：** `numpy=[0.227737, -0.107216]` vs `cuda=[0.227737, -0.107216]`（`diff_v=0.0`，`diff_w=0.0`）。剩余 2 次碰撞（`ped_headon_constvel`、`crowd_weave_3ped`）源于禁止倒车约束（`v_min = 0.0`）。
+
+#### RTX 5090 GPU 1 单环境采样规模基准（`B=1, T=20`，CUDA Graph vs Eager vs CPU NumPy）
+
+| Rollouts (`K`) | CUDA Graph (ms) | Graph P95 (ms) | 吞吐 (steps/s) | 轨迹步吞吐 (traj-steps/s) | Eager (ms) | CPU NumPy (ms) | 加速比 (vs CPU) | 峰值显存 (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `256` | **`3.713`** | `3.686` | `269.4` | `1,379,072` | `38.01` | `8.22` | `2.2×` | `24.97` |
+| `1024` | **`3.598`** | `3.582` | `277.9` | `5,691,896` | `38.24` | `17.25` | `4.8×` | `33.95` |
+| `4096` | **`3.710`** | `3.696` | `269.5` | `22,081,048` | `38.45` | `51.68` | **`13.9×`** | `45.49` |
+
+> **为何 Eager 恒为 ~38 ms？** 定位发现 20 步 Python eager 循环发起约 700 个小算子，在 2,048× 负载跨度下撞上宿主发射瓶颈；接入 **CUDA Graph 单次发射** 后延迟直降 **10.2–10.6×**。
+
+#### 批量多环境压力吞吐基准（CUDA Graph，`T=20`）
+
+| 并行环境 (`B`) | Rollouts (`K`) | CUDA Graph (ms) | 环境步吞吐 (steps/s) | 轨迹步吞吐 (traj-steps/s) | 峰值显存 (MiB) |
+|---:|---:|---:|---:|---:|---:|
+| `256` | `256` | `4.730` | **`54,120.3`** | `277,095,744` | `138.32` |
+| `512` | `1024` | `15.527` | `32,975.5` | **`675,339,157`** | `681.08` |
+| `128` | `4096` | `15.610` | `8,199.7` | `671,721,443` | `705.25` |
+
 ## 仓库目录结构
 
 ```text
@@ -197,14 +230,19 @@ isaac-sweeper-ros2/
 │   └── demo_vision_perception.gif   # 独立视觉感知渲染 GIF (600x338, 99 帧)
 ├── docs/
 │   ├── CODE_REVIEW.md               # 全仓深度审查报告（P0/P1/P2 分级与建议代码）
-│   ├── dwa_benchmark_viewer.html    # 零外链交互式 DWA vs Pure Pursuit 离线回放器
+│   ├── dwa_benchmark_viewer.html    # 零外链双语交互回放器（DWA + 动态行人 + MPPI 采样束）
 │   ├── dwa_local_planner_guide.md   # DWA 中文手册、Mermaid 原理图与 FAQ
 │   ├── nav_v3_report.md             # v3.2 实测验收报告
-│   └── ros2_closed_loop_report.md   # v2 实测验收报告
+│   ├── ros2_closed_loop_report.md   # v2 实测验收报告
+│   └── v3_gpu_benchmark.json        # RTX 5090 GPU 1 v3 动态与吞吐实测数据 JSON
 ├── src/
-│   ├── benchmark_planners.py        # 6 场景 Pure Pursuit vs DWA 离线对比基准
+│   ├── benchmark_mppi_v3.py         # v3 动态行人对比与 RTX 5090 CUDA Graph 吞吐基准
+│   ├── benchmark_planners.py        # 6 场景 Pure Pursuit / DWA / Smoothed+DWA 对比基准
 │   ├── benchmark_viewer.py          # docs/dwa_benchmark_viewer.html 生成器
-│   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与 Costmap2D
+│   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与膨胀层 Costmap2D
+│   ├── dynamic_obstacles.py         # 恒速/往返动态行人环境建模
+│   ├── mppi_controller.py           # GPU 批量向量化 MPPI（PyTorch CUDA）+ NumPy 回退
+│   ├── path_smoother.py             # 梯度/样条/混合路径平滑器与防碰撞回退
 │   ├── ros2_env.sh.example          # 脱敏环境配置模板（复制为 src/ros2_env.sh 使用）
 │   ├── ros2_preload.py              # 内置 ROS2 Humble 动态库 RTLD_GLOBAL 预加载
 │   ├── ros_nav_sim.py               # 进程 A (v3.2)：PhysX + LiDAR + 固定云台 HUD
@@ -218,7 +256,10 @@ isaac-sweeper-ros2/
 ├── tests/
 │   ├── _loader.py                   # 离线 AST 提取加载器（无需 Isaac Sim / ROS2）
 │   ├── test_dwa_local_planner.py    # DWA 参数/代价图防护、前向采样与极端边界测试
+│   ├── test_dynamic_obstacles.py    # 恒速/往返行人、弹性反弹与因果外推测试
+│   ├── test_mppi_controller.py      # MPPI 边界、双峰防撞锚点、一致性与双语页面测试
 │   ├── test_nav_planner.py          # 坐标、Log-Odds、代价图、A*、逃脱回退、Pure Pursuit 测试
+│   ├── test_path_smoother.py        # 膨胀衰减、路径平滑与防碰撞回退测试
 │   └── test_control_and_geometry.py # 扇区测距、卡死窗口、速度限幅、回调排干与射线测试
 ├── LICENSE                          # MIT 开源协议
 ├── README.md                        # 英文主文档
@@ -264,7 +305,13 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-共 182 条测试（原 54 条 AST 离线核心验证 + DWA 局部规划器、膨胀层、路径平滑器与极端边界用例），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
+共 **248 条离线通过**（另 1 条 PyTorch 数值一致性测试已在 RTX 5090 GPU 1 实测 `diff=0.0`），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
+
+```bash
+# 运行 v3 动态行人基准（RTX 5090 GPU 1 或纯 NumPy CPU 回退）
+CUDA_VISIBLE_DEVICES=1 python src/benchmark_mppi_v3.py --backend cuda --samples 1024
+python src/benchmark_mppi_v3.py --backend numpy --samples 256 --no-scaling
+```
 
 ### 2. 启动仿真与导航
 
