@@ -12,8 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-248_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-271_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
+![PPO RL v4](https://img.shields.io/badge/PPO_v4-100%25_(8%2F8)_dynamic-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -52,7 +53,8 @@ Both stacks run on a stock Isaac Sim 6.2 / Isaac Lab environment using the bundl
 - **Pure-Python DWA Local Planner & 6-Scenario Benchmark:** Zero-heavy-dependency `src/dwa_local_planner.py` aligned with `Costmap2D`, benchmarked against `Pure Pursuit` across 6 static/dynamic scenarios (`src/benchmark_planners.py`), doubling collision-free arrival rate (`33.3% → 66.7%`) with an interactive offline HTML replay viewer (`docs/dwa_benchmark_viewer.html` · **[Live Demo](https://aputongrena.github.io/demos/dwa-viewer/)**).
 - **Nav2-Style Inflation Layer + Path Smoother:** Exponential decay inflation layer on `Costmap2D` + pure-Python `src/path_smoother.py` (`gradient` / `cubic_spline` / `hybrid`) with high-density collision-safe fallback, reducing mean max curvature by **`47.8%`** and nearly doubling mean safety margin (**`+0.027 → +0.053 m`**).
 - **v3 Dynamic Pedestrians + GPU-Batched Vectorized MPPI:** Adds constant-velocity & ping-pong moving pedestrian environments (`src/dynamic_obstacles.py`) and a dual-backend MPPI sampling controller (`src/mppi_controller.py`: PyTorch CUDA `[B, K, T]` batched rollouts + pure NumPy CPU fallback with **bit-exact parity**, structured evasive anchors, and full-horizon bimodal collision guard). Benchmarked on **RTX 5090 (GPU 1)**, cutting dynamic collision rate **`75.0% → 25.0%`** and hitting **`675.3M traj-steps/s`** via CUDA Graph (`13.9×` faster than CPU NumPy at `K=4096`).
-- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (**248 passed**, 1 skipped without PyTorch; zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
+- **v4 GPU-Parallel PPO Dynamic Avoidance Policy:** Trains a lightweight Actor-Critic MLP (`64→128→128→2`, `25,090` actor params) across `B=1024` procedural domain-randomized GPU environments (`src/rl_ppo_env.py`, `src/train_ppo_v4.py`, zero benchmark leakage, `v_min=0.0` aligned). Exports pure-NumPy inference (`src/rl_ppo_policy.py` + `src/rl_ppo_weights_v4.npz`, **`93.2 KB`** `< 500 KB`) achieving **`100.0% (8/8)` collision-free success**, **`0.0%` collisions**, **`8.81 s`** mean arrival, and **`0.315 ms`** CPU step latency (`0.015 ms` CUDA Graph on RTX 5090).
+- **Offline Unit Tests, CI & Deep Review:** Standalone `pytest` suite (**271 passed**, 2 skipped without PyTorch; zero GPU/Isaac/ROS2 runtime needed), GitHub Actions offline CI (Ubuntu + Python 3.12), and a prioritized audit in [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md).
 
 ---
 
@@ -218,6 +220,31 @@ Measured on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`, PyTorch `2.11
 | `512` | `1024` | `15.527` | `32,975.5` | **`675,339,157`** | `681.08` |
 | `128` | `4096` | `15.610` | `8,199.7` | `671,721,443` | `705.25` |
 
+### v4 Head-to-Head Benchmark: DWA vs Smoothed + DWA vs GPU-MPPI vs PPO-RL (RTX 5090 GPU 1)
+
+Trained on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`, PyTorch `2.11.0+cu128`, CUDA `12.8`)** with `B=1024` purely procedural, domain-randomized environments (5 random archetypes: crossing, head-on/overtaking, multi-pedestrian crowds, L/S-turns, random furniture rooms — zero benchmark scenario coordinates used during training). All 4 planners share the exact same 8 dynamic pedestrian scenarios, differential-drive dynamics, and non-reversing limit (`v_min = 0.0`). Raw JSON: [`docs/v4_rl_ppo_benchmark.json`](docs/v4_rl_ppo_benchmark.json) · Weights: `src/rl_ppo_weights_v4.npz` (`95,399 B` / `93.2 KB`, pure NumPy, zero PyTorch needed for inference).
+
+| Planner | Success (no hit) | Arrival | Collision Rate | Mean Time (all / safe, s) | Smoothness (rad/s²) | Min Clearance (worst / mean, m) | Step Latency (avg / P95, ms) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `DWA` | `12.5% (1/8)` | `87.5% (7/8)` | `75.0% (6/8)` | `15.18 / 11.30` | `0.359` | `-0.351 / -0.121` | `8.369 / 10.715` |
+| `Smoothed + DWA` | `25.0% (2/8)` | `87.5% (7/8)` | `62.5% (5/8)` | `14.86 / 15.20` | `0.304` | `-0.363 / -0.109` | `10.374 / 13.360` |
+| `GPU-MPPI (1024)` | `75.0% (6/8)` | `100.0% (8/8)` | `25.0% (2/8)` | `10.41 / 9.93` | `0.527` | `-0.349 / +0.158` | `39.698 / 39.248` *(eager)* |
+| **`PPO-RL (v4)`** | **`100.0% (8/8)`** | **`100.0% (8/8)`** | **`0.0% (0/8)`** | **`8.81 / 8.81`** | `1.144` | **`+0.054 / +0.551`** | **`0.315 / 0.324`** *(CPU NumPy)* |
+| `PPO-RL raw-path (v4)` *(no smoother)* | `100.0% (8/8)` | `100.0% (8/8)` | `0.0% (0/8)` | `8.78 / 8.78` | `1.148` | `+0.053 / +0.545` | `0.306 / 0.315` *(CPU NumPy)* |
+
+> **Training summary & honest tradeoff:** `7,995,392` env-steps (`244` updates) finished in **`188.0 s`** at **`42,534 env-steps/s`** (`60.1 MiB` peak VRAM), reaching **`86.72%`** collision-free success (`0.0%` timeout, `+0.467 m` mean min clearance) on 256 held-out randomized eval envs at update `210` (`6.88M` steps). Unlike DWA/MPPI, PPO-RL executes proactive wider steering arcs (`5.62 m` avg traj vs `4.73 m` MPPI), solving both `ped_headon_constvel` (`+0.92 m`) and `crowd_weave_3ped` (`+0.53 m`) without reversing, at the cost of higher angular-acceleration agility (`1.144 rad/s²` vs `0.527` MPPI / `0.304` Smoothed+DWA). **NumPy ↔ CUDA parity:** `abs_diff_raw = 2e-7`, `abs_diff_v = 1e-7`, `abs_diff_w = 0.0`.
+
+#### PPO-RL (v4) Actor Inference Latency (RTX 5090 GPU 1 vs Pure NumPy CPU)
+
+| Backend / Batch (`B`) | Eager (ms) | CUDA Graph (ms) | Graph P95 (ms) | Throughput (inf/s) | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|
+| CPU NumPy (`B=1`, full `compute_cmd` w/ 36-ray LiDAR) | `0.2871` | — | `0.2939` *(P95)* | `3,483` | — |
+| CPU NumPy (`B=1`, MLP only) | `0.0108` | — | `0.0107` *(P95)* | `93,023` | — |
+| PyTorch CUDA (`B=1`) | `0.1145` | **`0.0150`** | `0.0153` | `66,812` | `27.47` |
+| PyTorch CUDA (`B=64`) | `0.1353` | `0.0227` | `0.0231` | `2,821,479` | `45.80` |
+| PyTorch CUDA (`B=256`) | `0.1340` | `0.0248` | `0.0251` | `10,331,459` | `55.16` |
+| PyTorch CUDA (`B=1024`) | `0.1299` | **`0.0245`** | `0.0250` | **`41,772,512`** | `74.36` |
+
 ## Repository Structure
 
 ```text
@@ -234,15 +261,21 @@ isaac-sweeper-ros2/
 │   ├── dwa_local_planner_guide.md   # Chinese DWA guide, Mermaid diagrams & FAQ
 │   ├── nav_v3_report.md             # v3.2 measured acceptance report (Chinese)
 │   ├── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
-│   └── v3_gpu_benchmark.json        # Measured RTX 5090 GPU 1 v3 dynamic & throughput JSON
+│   ├── v3_gpu_benchmark.json        # Measured RTX 5090 GPU 1 v3 dynamic & throughput JSON
+│   └── v4_rl_ppo_benchmark.json     # Measured RTX 5090 GPU 1 v4 4-way & PPO inference JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 dynamic pedestrian & RTX 5090 CUDA Graph benchmark
 │   ├── benchmark_planners.py        # 6-scenario Pure Pursuit / DWA / Smoothed+DWA benchmark
+│   ├── benchmark_ppo_v4.py          # v4 4-way benchmark (DWA/SmDWA/MPPI/PPO) & GPU timing
 │   ├── benchmark_viewer.py          # Generator for docs/dwa_benchmark_viewer.html
 │   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D (inflation)
 │   ├── dynamic_obstacles.py         # Constant-velocity & ping-pong moving pedestrian models
 │   ├── mppi_controller.py           # Vectorized GPU-MPPI (PyTorch CUDA) + NumPy CPU fallback
 │   ├── path_smoother.py             # Gradient / cubic-spline / hybrid smoother with safe fallback
+│   ├── rl_ppo_env.py                # GPU-vectorized 2D dynamic avoidance RL env (B=1024, CUDA)
+│   ├── rl_ppo_policy.py             # Pure-NumPy v4 PPO inference policy (zero PyTorch deps)
+│   ├── rl_ppo_weights_v4.npz        # Lightweight exported actor weights (93.2 KB, < 500 KB)
+│   ├── train_ppo_v4.py              # PyTorch CUDA PPO trainer (.pt saved outside Git)
 │   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
 │   ├── ros2_preload.py              # RTLD_GLOBAL preload of bundled ROS2 Humble .so libs
 │   ├── ros_nav_sim.py               # Process A (v3.2): PhysX + LiDAR + fixed gimbal HUD
@@ -260,6 +293,7 @@ isaac-sweeper-ros2/
 │   ├── test_mppi_controller.py      # MPPI bounds, bimodal guard, parity & viewer v3 tests
 │   ├── test_nav_planner.py          # Grid, Log-Odds, costmap, A*, fallback, Pure Pursuit tests
 │   ├── test_path_smoother.py        # Inflation decay, smoother & collision-safe fallback tests
+│   ├── test_rl_ppo_policy.py        # Pure-NumPy PPO weights, obs rotation, bounds & parity tests
 │   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
 ├── LICENSE                          # MIT License
 ├── README.md                        # English documentation (this file)
@@ -305,12 +339,15 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-All 248 offline tests (plus 1 PyTorch parity check executed on GPU, bit-exact `0.0` diff on RTX 5090) verify pure-algorithm functions from `src/` without initializing `rclpy` or `SimulationApp`, and run automatically on every push/PR in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+All 271 offline tests (plus 2 PyTorch parity checks skipped automatically in CPU-only CI and verified on RTX 5090 GPU 1 with `<= 2e-7` diff) verify pure-algorithm functions from `src/` without initializing `rclpy` or `SimulationApp`, and run automatically on every push/PR in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ```bash
 # Run v3 dynamic pedestrian benchmark (GPU CUDA or pure NumPy CPU fallback)
 CUDA_VISIBLE_DEVICES=1 python src/benchmark_mppi_v3.py --backend cuda --samples 1024
 python src/benchmark_mppi_v3.py --backend numpy --samples 256 --no-scaling
+
+# Run v4 4-way benchmark (DWA / Smoothed+DWA / GPU-MPPI / PPO-RL)
+CUDA_VISIBLE_DEVICES=1 python src/benchmark_ppo_v4.py --backend cuda --mppi-samples 1024
 ```
 
 ### 2. Run the Full Simulation Stack

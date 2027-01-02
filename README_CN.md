@@ -12,8 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-248_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-271_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
+![PPO RL v4](https://img.shields.io/badge/PPO_v4-100%25_(8%2F8)_dynamic-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -52,7 +53,8 @@
 - **纯 Python DWA 局部规划器与 6 场景基准：** 零重依赖实现 `src/dwa_local_planner.py`（对齐 `Costmap2D` 接口），在 6 组静态/动态场景下与 `Pure Pursuit` 同动力学对比（`src/benchmark_planners.py`），无碰撞到达率翻倍（`33.3% → 66.7%`），配离线交互 HTML 回放器（`docs/dwa_benchmark_viewer.html` · **[在线演示](https://aputongrena.github.io/demos/dwa-viewer/)**）。
 - **Nav2 风格膨胀层 + 路径平滑器：** 为 `Costmap2D` 补充指数衰减膨胀层，新增纯 Python `src/path_smoother.py`（支持 `gradient` / `cubic_spline` / `hybrid` 与高密度防碰撞回退校验），最大曲率降 **`47.8%`**、安全裕度提升近翻倍（**`+0.027 → +0.053 m`**）。
 - **v3 动态移动行人 + GPU 批量向量化 MPPI：** 新增恒速/往返行人环境模块（`src/dynamic_obstacles.py`）与双后端 MPPI 采样控制器（`src/mppi_controller.py`：PyTorch CUDA `[B, K, T]` 批量并行采样 + 纯 NumPy CPU 回退，**数值完全一致 `diff=0.0`**，内置结构化避障锚点与全时域双峰防撞保护）。**RTX 5090 GPU 1** 实测动态碰撞率 **`75.0% → 25.0%`**，CUDA Graph 吞吐达 **`675.3M traj-steps/s`**（`K=4096` 较 CPU NumPy 提速 **`13.9×`**）。
-- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（**248 项通过**，1 项 PyTorch 校验在纯 CPU CI 自动跳过）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
+- **v4 GPU 并行 PPO 动态避障策略：** 基于 `B=1024` 纯程序化域随机化 GPU 环境（`src/rl_ppo_env.py`、`src/train_ppo_v4.py`，零基准场景泄漏，严格对齐 `v_min=0.0`）训练轻量 Actor-Critic MLP（`64→128→128→2`，Actor `25,090` 参数），导出纯 NumPy 推理模块（`src/rl_ppo_policy.py` + `src/rl_ppo_weights_v4.npz`，仅 **`93.2 KB`** `< 500 KB`）。同台 8 动态行人场景拿下 **`100.0% (8/8)` 无碰撞成功率、`0.0%` 碰撞率、`8.81 s` 平均到达与 `0.315 ms` 单步 CPU 耗时**（RTX 5090 CUDA Graph 单步 `0.015 ms`）。
+- **离线单元测试、CI 与深度审查：** 内置可完全脱离 GPU/Isaac/ROS2 运行的 `pytest` 用例（**271 项通过**，2 项 PyTorch 校验在纯 CPU CI 自动跳过）、GitHub Actions 离线 CI（Ubuntu + Python 3.12），以及按 P0/P1/P2 分级的全仓审查报告 [`docs/CODE_REVIEW.md`](docs/CODE_REVIEW.md)。
 
 ---
 
@@ -218,6 +220,31 @@ flowchart LR
 | `512` | `1024` | `15.527` | `32,975.5` | **`675,339,157`** | `681.08` |
 | `128` | `4096` | `15.610` | `8,199.7` | `671,721,443` | `705.25` |
 
+### v4 四方同台基准实测：DWA vs 平滑+DWA vs GPU-MPPI vs PPO-RL（RTX 5090 GPU 1）
+
+在 **`lab5090` RTX 5090 GPU 1（`CUDA_VISIBLE_DEVICES=1`，PyTorch `2.11.0+cu128`，CUDA `12.8`）** 上基于 `B=1024` 纯程序化域随机化环境训练（5 类随机原型：横穿走廊、迎面/超车、多人混合穿行、急转 L/S 弯、随机家具房间；训练期间绝不接触 8 个评估基准场景坐标）。四方共享完全相同的 8 个动态行人场景、差速轮动力学与 `v_min = 0.0` 非倒车边界。原始数据：[`docs/v4_rl_ppo_benchmark.json`](docs/v4_rl_ppo_benchmark.json) · 轻量化权重：`src/rl_ppo_weights_v4.npz`（`95,399 B` / `93.2 KB`，纯 NumPy 零 PyTorch 推理）。
+
+| 方案 | 成功率（无碰到达） | 到达率 | 碰撞率 | 平均到达时间（全部/成功, s） | 平滑度 (rad/s²) | 最小净距（最差/均值, m） | 单拍耗时（均值/P95, ms） |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `DWA` | `12.5% (1/8)` | `87.5% (7/8)` | `75.0% (6/8)` | `15.18 / 11.30` | `0.359` | `-0.351 / -0.121` | `8.369 / 10.715` |
+| `Smoothed + DWA` | `25.0% (2/8)` | `87.5% (7/8)` | `62.5% (5/8)` | `14.86 / 15.20` | `0.304` | `-0.363 / -0.109` | `10.374 / 13.360` |
+| `GPU-MPPI (1024)` | `75.0% (6/8)` | `100.0% (8/8)` | `25.0% (2/8)` | `10.41 / 9.93` | `0.527` | `-0.349 / +0.158` | `39.698 / 39.248` *(eager)* |
+| **`PPO-RL (v4)`** | **`100.0% (8/8)`** | **`100.0% (8/8)`** | **`0.0% (0/8)`** | **`8.81 / 8.81`** | `1.144` | **`+0.054 / +0.551`** | **`0.315 / 0.324`** *(CPU NumPy)* |
+| `PPO-RL raw-path (v4)` *(无平滑消融)* | `100.0% (8/8)` | `100.0% (8/8)` | `0.0% (0/8)` | `8.78 / 8.78` | `1.148` | `+0.053 / +0.545` | `0.306 / 0.315` *(CPU NumPy)* |
+
+> **训练摘要与如实权衡：** 共训练 **`7,995,392`** env-steps（`244` 次更新），耗时 **`188.0 s`**，吞吐 **`42,534 env-steps/s`**，峰值显存 **`60.1 MiB`**；第 `210` 次更新（`6.88M` 步）在 256 个留出随机化验证环境上取得最佳无碰成功率 **`86.72%`**（超时率 `0.0%`，平均最小净距 `+0.467 m`）。在不允许倒车（`v_min = 0.0`）的前提下，PPO-RL 通过提前大弧度主动绕行（平均轨迹长 `5.62 m` vs MPPI `4.73 m`），一举攻克 `ped_headon_constvel`（`+0.92 m`）与 `crowd_weave_3ped`（`+0.53 m`）；代价是转向响应更激进（平滑度 `1.144 rad/s²` vs MPPI `0.527` / 平滑+DWA `0.304`）。**NumPy ↔ CUDA 一致性：** `abs_diff_raw = 2e-7`，`abs_diff_v = 1e-7`，`abs_diff_w = 0.0`。
+
+#### PPO-RL (v4) 策略推理耗时实测（RTX 5090 GPU 1 vs 纯 NumPy CPU）
+
+| 后端 / 批量（`B`） | Eager (ms) | CUDA Graph (ms) | P95 (ms) | 吞吐 (inf/s) | 峰值显存 (MiB) |
+|---|---:|---:|---:|---:|---:|
+| CPU NumPy（`B=1`，含 36 线激光端到端 `compute_cmd`） | `0.2871` | — | `0.2939` | `3,483` | — |
+| CPU NumPy（`B=1`，纯 MLP 前向） | `0.0108` | — | `0.0107` | `93,023` | — |
+| PyTorch CUDA（`B=1`） | `0.1145` | **`0.0150`** | `0.0153` | `66,812` | `27.47` |
+| PyTorch CUDA（`B=64`） | `0.1353` | `0.0227` | `0.0231` | `2,821,479` | `45.80` |
+| PyTorch CUDA（`B=256`） | `0.1340` | `0.0248` | `0.0251` | `10,331,459` | `55.16` |
+| PyTorch CUDA（`B=1024`） | `0.1299` | **`0.0245`** | `0.0250` | **`41,772,512`** | `74.36` |
+
 ## 仓库目录结构
 
 ```text
@@ -234,15 +261,21 @@ isaac-sweeper-ros2/
 │   ├── dwa_local_planner_guide.md   # DWA 中文手册、Mermaid 原理图与 FAQ
 │   ├── nav_v3_report.md             # v3.2 实测验收报告
 │   ├── ros2_closed_loop_report.md   # v2 实测验收报告
-│   └── v3_gpu_benchmark.json        # RTX 5090 GPU 1 v3 动态与吞吐实测数据 JSON
+│   ├── v3_gpu_benchmark.json        # RTX 5090 GPU 1 v3 动态与吞吐实测数据 JSON
+│   └── v4_rl_ppo_benchmark.json     # RTX 5090 GPU 1 v4 四方同台与推理耗时实测 JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 动态行人对比与 RTX 5090 CUDA Graph 吞吐基准
 │   ├── benchmark_planners.py        # 6 场景 Pure Pursuit / DWA / Smoothed+DWA 对比基准
+│   ├── benchmark_ppo_v4.py          # v4 四方同台基准（DWA/SmDWA/MPPI/PPO）与 GPU 推理测速
 │   ├── benchmark_viewer.py          # docs/dwa_benchmark_viewer.html 生成器
 │   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与膨胀层 Costmap2D
 │   ├── dynamic_obstacles.py         # 恒速/往返动态行人环境建模
 │   ├── mppi_controller.py           # GPU 批量向量化 MPPI（PyTorch CUDA）+ NumPy 回退
 │   ├── path_smoother.py             # 梯度/样条/混合路径平滑器与防碰撞回退
+│   ├── rl_ppo_env.py                # GPU 向量化 2D 动态避障训练环境（B=1024，CUDA）
+│   ├── rl_ppo_policy.py             # 纯 NumPy v4 PPO 推理策略（零 PyTorch 依赖）
+│   ├── rl_ppo_weights_v4.npz        # 轻量化导出 Actor 权重（93.2 KB，< 500 KB）
+│   ├── train_ppo_v4.py              # PyTorch CUDA PPO 训练脚本（.pt 保存在仓库外）
 │   ├── ros2_env.sh.example          # 脱敏环境配置模板（复制为 src/ros2_env.sh 使用）
 │   ├── ros2_preload.py              # 内置 ROS2 Humble 动态库 RTLD_GLOBAL 预加载
 │   ├── ros_nav_sim.py               # 进程 A (v3.2)：PhysX + LiDAR + 固定云台 HUD
@@ -260,6 +293,7 @@ isaac-sweeper-ros2/
 │   ├── test_mppi_controller.py      # MPPI 边界、双峰防撞锚点、一致性与双语页面测试
 │   ├── test_nav_planner.py          # 坐标、Log-Odds、代价图、A*、逃脱回退、Pure Pursuit 测试
 │   ├── test_path_smoother.py        # 膨胀衰减、路径平滑与防碰撞回退测试
+│   ├── test_rl_ppo_policy.py        # 纯 NumPy PPO 权重、坐标旋转、边界裁剪与一致性测试
 │   └── test_control_and_geometry.py # 扇区测距、卡死窗口、速度限幅、回调排干与射线测试
 ├── LICENSE                          # MIT 开源协议
 ├── README.md                        # 英文主文档
@@ -305,12 +339,15 @@ isaac-sweeper-ros2/
 python -m pytest -v tests/
 ```
 
-共 **248 条离线通过**（另 1 条 PyTorch 数值一致性测试已在 RTX 5090 GPU 1 实测 `diff=0.0`），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
+共 **271 条离线通过**（另 2 条 PyTorch 数值一致性测试在纯 CPU CI 自动跳过，已在 RTX 5090 GPU 1 实测误差 `<= 2e-7`），直接验证 `src/` 中的真实纯算法函数，不启动 `rclpy` 与 `SimulationApp`，并由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在每次 push / PR 时自动运行。
 
 ```bash
 # 运行 v3 动态行人基准（RTX 5090 GPU 1 或纯 NumPy CPU 回退）
 CUDA_VISIBLE_DEVICES=1 python src/benchmark_mppi_v3.py --backend cuda --samples 1024
 python src/benchmark_mppi_v3.py --backend numpy --samples 256 --no-scaling
+
+# 运行 v4 四方同台基准（DWA / Smoothed+DWA / GPU-MPPI / PPO-RL）
+CUDA_VISIBLE_DEVICES=1 python src/benchmark_ppo_v4.py --backend cuda --mppi-samples 1024
 ```
 
 ### 2. 启动仿真与导航
