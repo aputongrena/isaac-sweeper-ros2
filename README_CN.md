@@ -12,9 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-308_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-332_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
-![PPO RL v5](https://img.shields.io/badge/PPO_v5-0.326_rad%2Fs%C2%B2_%2B_CBF_Shield-00A3E0)
+![PPO RL v6](https://img.shields.io/badge/PPO_v6-CNN%2BLiDAR_84.7%25_S2R-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -277,6 +277,31 @@ flowchart LR
 
 > **如实权衡：** 强平滑约束在突发丢点 + 1 拍延迟下略微降低了裸策略的激进闪避率（`77.0%` vs `83.9%`）；包裹仅 `0.24 ms` 的纯 NumPy 2D CBF/TTC 安全护盾后，`PPO-v5` 碰撞率直降 **`-9.0%`**（`22.0% → 13.0%`，优于裸 `PPO-v4` 的 `15.6%`），同时维持 **`0.433 rad/s²`** 高平滑度（比 `v4` 平滑 **2.2 倍**）。
 
+### v6 多模态端到端策略：局部 32×32 CNN + 36 线激光 + BF16（RTX 5090 GPU 1）
+
+在 **`lab5090` RTX 5090 GPU 1（`CUDA_VISIBLE_DEVICES=1`）** 上开启 `torch.amp.autocast('cuda', dtype=torch.bfloat16)` 训练 **`11,796,480` env-steps（`480` 轮，`B=1024, T=24`）**。输入由机器人中心航向对齐的 `32×32×2` 双通道局部占据栅格（通道 0：静态障碍；通道 1：动态行人因果恒速预测轨迹热力图）经 3 层 Strided Conv2D（`2→16→32→48`）+ GlobalAvgPool（含零参数左右极性差）与 `46` 维激光/目标/速度 MLP 融合输出平滑速度（Actor `50,402` 参数，纯 NumPy `src/multimodal_weights_v6.npz` = **`190,963 B` / `186.5 KB`**，`< 800 KB`）。原始数据：[`docs/v6_multimodal_benchmark.json`](docs/v6_multimodal_benchmark.json)。
+
+#### 干净 8 场景 & 1,000 局严苛扰动 + 60° 激光扇区遮挡压测
+
+| 评估维度 | 方案 | 成功率(%) | 碰撞率(%) | 到达时间(s) | 平滑度(rad/s²) | 最小净距（最差或P5 / 均值, m） | 护盾介入率 | 单拍耗时(ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 干净 8 场景 | `PPO-v5 (vector)` | `100.0%` | `0.0%` | `9.05` | `0.326` | `+0.230 / +0.552` | `0.00%` | **`0.316`** |
+| 干净 8 场景 | **`PPO-v6 (CNN+LiDAR)`** | **`100.0%`** | **`0.0%`** | **`8.90`** | **`0.323`** | `+0.246 /` **`+0.575`** | `0.00%` | `1.018` |
+| 干净 8 场景 | **`PPO-v6 + Shield`** | **`100.0%`** | **`0.0%`** | `9.00` | **`0.324`** | **`+0.247`** `/ +0.561` | **`1.25%`** | `1.418` |
+| 1,000 局遮挡压测 | `PPO-v5 (vector)` | `77.30%` | `21.20%` | — | `0.425` | `-0.255 / +0.388` | `0.00%` | **`0.295`** |
+| 1,000 局遮挡压测 | `PPO-v6 (CNN+LiDAR)` | `78.30%` | `20.80%` | — | **`0.378`** | `-0.232 / +0.418` | `0.00%` | `1.103` |
+| 1,000 局遮挡压测 | **`PPO-v6 + Shield`** | **`84.70%`** | **`12.20%`** | — | `0.403` | **`-0.208 / +0.449`** | **`10.72%`** | `1.570` |
+
+#### 抗激光丢点与连续盲区消融（每档 300 局共享场景）
+
+| 遮挡条件 | `PPO-v5` 成功率 / 碰撞率 / 平滑度 | **`PPO-v6` 成功率 / 碰撞率 / 平滑度** | v6 优势 |
+|---|---:|---:|---:|
+| 干净激光（`0%` 丢点、`0°` 盲区） | `77.00% / 21.00% / 0.333` | **`83.67% / 14.67% / 0.346`** | **`+6.67%` SR, `-6.33%` col** |
+| `15%` 丢点 + `60°` 盲区 | `78.00% / 21.33% / 0.423` | **`80.67% / 18.33% / 0.375`** | **`+2.67%` SR, `-3.00%` col** |
+| `30%` 丢点 + `90°` 盲区 | `75.00% / 24.00% / 0.443` | **`80.67% / 18.67% / 0.383`** | **`+5.67%` SR, `-5.33%` col** |
+
+> **BF16 vs FP32 实测与数值一致性（RTX 5090 GPU 1，`B=4096` 训练步）：** `FP32 = 6.738 ms`（`607,870/s`，`423.9 MiB`）vs `BF16 = 9.223 ms`（`444,100/s`，**`272.9 MiB` — 省显存 `35.6%`**；因 50K 轻量 CNN 上 autocast 类型转换开销高于张量核心收益，吞吐为 `0.73×`）。全程训练耗时 `1,260.3 s`（`9,360 env-steps/s`，峰值显存 `478.5 MiB`），留出干净集达 **`85.94%`**、遮挡扰动集达 **`84.38%`**（仅掉点 **`1.56%`**）。**NumPy ↔ CUDA 一致性：** `FP32 max_abs_diff = 7.43e-5`、`BF16 max_abs_diff = 5.45e-3`；CPU NumPy 端到端耗时 `0.908 ms`（纯网络 `0.368 ms`，含护盾 `1.162 ms`）；GPU `B=1024` 推理 `0.490 ms`（`2.09M inf/s`, FP32）/ `0.744 ms`（`1.38M inf/s`, BF16）。
+
 ## 仓库目录结构
 
 ```text
@@ -295,9 +320,11 @@ isaac-sweeper-ros2/
 │   ├── ros2_closed_loop_report.md   # v2 实测验收报告
 │   ├── v3_gpu_benchmark.json        # RTX 5090 GPU 1 v3 动态与吞吐实测数据 JSON
 │   ├── v4_rl_ppo_benchmark.json     # RTX 5090 GPU 1 v4 四方同台与推理耗时实测 JSON
-│   └── v5_sim2real_benchmark.json   # RTX 5090 GPU 1 v5 3 种子与 1,000 局扰动实测 JSON
+│   ├── v5_sim2real_benchmark.json   # RTX 5090 GPU 1 v5 3 种子与 1,000 局扰动实测 JSON
+│   └── v6_multimodal_benchmark.json # RTX 5090 GPU 1 v6 CNN+激光与遮挡消融实测 JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 动态行人对比与 RTX 5090 CUDA Graph 吞吐基准
+│   ├── benchmark_multimodal_v6.py   # v6 多模态、1,000 局遮挡压测与 BF16/FP32 基准
 │   ├── benchmark_planners.py        # 6 场景 Pure Pursuit / DWA / Smoothed+DWA 对比基准
 │   ├── benchmark_ppo_v4.py          # v4 四方同台基准（DWA/SmDWA/MPPI/PPO）与 GPU 推理测速
 │   ├── benchmark_sim2real_v5.py     # v5 干净 8 场景与 1,000 局严苛扰动压测脚本
@@ -305,12 +332,15 @@ isaac-sweeper-ros2/
 │   ├── dwa_local_planner.py         # 纯 Python DWA 局部规划器与膨胀层 Costmap2D
 │   ├── dynamic_obstacles.py         # 恒速/往返动态行人环境建模
 │   ├── mppi_controller.py           # GPU 批量向量化 MPPI（PyTorch CUDA）+ NumPy 回退
+│   ├── multimodal_nav_policy.py     # 纯 NumPy v6 32×32 CNN + 36 线激光融合策略
+│   ├── multimodal_weights_v6.npz    # 轻量化导出 v6 Actor 权重（186.5 KB，< 800 KB）
 │   ├── path_smoother.py             # 梯度/样条/混合路径平滑器与防碰撞回退
 │   ├── rl_ppo_env.py                # GPU 向量化 2D 动态避障训练环境（B=1024，CUDA）
 │   ├── rl_ppo_policy.py             # 纯 NumPy v4/v5 PPO 推理策略（零 PyTorch 依赖）
 │   ├── rl_ppo_weights_v4.npz        # 轻量化导出 v4 Actor 权重（93.2 KB，< 500 KB）
 │   ├── rl_ppo_weights_v5.npz        # 轻量化导出 v5 Actor 权重（93.4 KB，< 500 KB）
 │   ├── safety_shield.py             # 纯 NumPy 亚毫秒级 2D CBF / 前向 TTC 安全护盾
+│   ├── train_multimodal_v6.py       # PyTorch CUDA BF16 多模态 PPO 训练脚本（.pt 在仓库外）
 │   ├── train_ppo_v4.py              # PyTorch CUDA PPO v4 训练脚本（.pt 保存在仓库外）
 │   ├── train_ppo_v5.py              # PyTorch CUDA 3 种子 CAPS-PPO Sim-to-Real 训练脚本
 │   ├── ros2_env.sh.example          # 脱敏环境配置模板（复制为 src/ros2_env.sh 使用）
@@ -332,6 +362,7 @@ isaac-sweeper-ros2/
 │   ├── test_path_smoother.py        # 膨胀衰减、路径平滑与防碰撞回退测试
 │   ├── test_rl_ppo_policy.py        # 纯 NumPy PPO 权重、坐标旋转、边界裁剪与一致性测试
 │   ├── test_v5_sim2real_shield.py   # 安全护盾、平滑度、扰动鲁棒性与 v5 一致性测试
+│   ├── test_multimodal_v6.py        # 局部栅格、纯 NumPy Conv2D、遮挡与 v6 一致性测试
 │   └── test_control_and_geometry.py # 扇区测距、卡死窗口、速度限幅、回调排干与射线测试
 ├── LICENSE                          # MIT 开源协议
 ├── README.md                        # 英文主文档

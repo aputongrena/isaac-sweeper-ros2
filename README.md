@@ -12,9 +12,9 @@
 ![Isaac Sim 6.2](https://img.shields.io/badge/Isaac_Sim-6.2-76B900?logo=nvidia&logoColor=white)
 ![ROS2 Humble](https://img.shields.io/badge/ROS2-Humble_(Bundled)-22314E?logo=ros&logoColor=white)
 ![Physics PhysX](https://img.shields.io/badge/Physics-PhysX_Articulation-00A3E0)
-![Tests](https://img.shields.io/badge/pytest-308_passed_(offline)-2EA043)
+![Tests](https://img.shields.io/badge/pytest-332_passed_(offline)-2EA043)
 ![GPU MPPI](https://img.shields.io/badge/RTX_5090-675M_traj--steps%2Fs-76B900?logo=nvidia&logoColor=white)
-![PPO RL v5](https://img.shields.io/badge/PPO_v5-0.326_rad%2Fs%C2%B2_%2B_CBF_Shield-00A3E0)
+![PPO RL v6](https://img.shields.io/badge/PPO_v6-CNN%2BLiDAR_84.7%25_S2R-00A3E0)
 ![License MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 </div>
@@ -277,6 +277,31 @@ Every episode overlays LiDAR noise `0.035 m` + `10%` ray dropout + `±12%` wheel
 
 > **Honest engineering tradeoff:** Aggressive angular-acceleration smoothing slightly trades off pure-policy reactive agility under combined `10%` dropout + `1`-step delay (`77.0%` vs `83.9%`); adding the `0.24 ms` pure-NumPy 2D CBF/TTC Safety Shield slashes `PPO-v5` collisions by **`-9.0%`** (`22.0% → 13.0%`, beating unshielded `PPO-v4` `15.6%`) while keeping smoothness at **`0.433 rad/s²`** (`2.2×` smoother than `v4`).
 
+### v6 Multimodal End-to-End Policy: Egocentric 32×32 CNN + 36-Ray LiDAR + BF16 (RTX 5090 GPU 1)
+
+Trained on **`lab5090` RTX 5090 (GPU 1, `CUDA_VISIBLE_DEVICES=1`)** with `torch.amp.autocast('cuda', dtype=torch.bfloat16)` across **`11,796,480` env-steps (`480` updates, `B=1024, T=24`)** combining a yaw-aligned `32×32×2` egocentric occupancy grid (Ch0: static obstacles; Ch1: causal dynamic pedestrian predicted trajectory heatmap) encoded via 3-layer strided Conv2D (`2→16→32→48`) + GlobalAvgPool (+ zero-param L/R polarity diff) with a 46-dim LiDAR/goal/velocity MLP (`50,402` actor params, pure-NumPy `src/multimodal_weights_v6.npz` = **`190,963 B` / `186.5 KB`**, `< 800 KB`). Raw JSON: [`docs/v6_multimodal_benchmark.json`](docs/v6_multimodal_benchmark.json).
+
+#### Clean 8 Dynamic Scenarios & 1,000-Episode Sim-to-Real + 60° Blind-Sector Stress Test
+
+| Benchmark | Planner | Success (%) | Collision (%) | Mean Time (s) | Smoothness (rad/s²) | Min Clearance (worst or P5 / mean, m) | Shield Intv (%) | Latency (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Clean (8) | `PPO-v5 (vector)` | `100.0%` | `0.0%` | `9.05` | `0.326` | `+0.230 / +0.552` | `0.00%` | **`0.316`** |
+| Clean (8) | **`PPO-v6 (CNN+LiDAR)`** | **`100.0%`** | **`0.0%`** | **`8.90`** | **`0.323`** | `+0.246 /` **`+0.575`** | `0.00%` | `1.018` |
+| Clean (8) | **`PPO-v6 + Shield`** | **`100.0%`** | **`0.0%`** | `9.00` | **`0.324`** | **`+0.247`** `/ +0.561` | **`1.25%`** | `1.418` |
+| Stress (1,000) | `PPO-v5 (vector)` | `77.30%` | `21.20%` | — | `0.425` | `-0.255 / +0.388` | `0.00%` | **`0.295`** |
+| Stress (1,000) | `PPO-v6 (CNN+LiDAR)` | `78.30%` | `20.80%` | — | **`0.378`** | `-0.232 / +0.418` | `0.00%` | `1.103` |
+| Stress (1,000) | **`PPO-v6 + Shield`** | **`84.70%`** | **`12.20%`** | — | `0.403` | **`-0.208 / +0.449`** | **`10.72%`** | `1.570` |
+
+#### LiDAR Dropout & Blind-Sector Occlusion Ablation (300 shared episodes/level)
+
+| Condition | `PPO-v5` SR / Col / Sm | **`PPO-v6` SR / Col / Sm** | v6 Gain |
+|---|---:|---:|---:|
+| Clean LiDAR (`0%` drop, `0°` blind) | `77.00% / 21.00% / 0.333` | **`83.67% / 14.67% / 0.346`** | **`+6.67%` SR, `-6.33%` col** |
+| `15%` drop + `60°` blind sector | `78.00% / 21.33% / 0.423` | **`80.67% / 18.33% / 0.375`** | **`+2.67%` SR, `-3.00%` col** |
+| `30%` drop + `90°` blind sector | `75.00% / 24.00% / 0.443` | **`80.67% / 18.67% / 0.383`** | **`+5.67%` SR, `-5.33%` col** |
+
+> **BF16 vs FP32 profiling & parity (RTX 5090 GPU 1, `B=4096` train step):** `FP32 = 6.738 ms` (`607,870 samples/s`, `423.9 MiB`) vs `BF16 = 9.223 ms` (`444,100 samples/s`, **`272.9 MiB` — `35.6%` VRAM saved**; `0.73×` throughput on this compact 50K-param CNN because autocast cast overhead outweighs Tensor Core FLOP savings). Full training finished in `1,260.3 s` (`9,360 env-steps/s`, `478.5 MiB` peak VRAM), reaching **`85.94%`** clean eval SR and **`84.38%`** occluded-S2R eval SR (`1.56%` gap!). **NumPy ↔ CUDA parity:** `FP32 max_abs_diff = 7.43e-5`, `BF16 max_abs_diff = 5.45e-3`; CPU NumPy end-to-end latency `0.908 ms` (net only `0.368 ms`, w/ Shield `1.162 ms`); GPU `B=1024` inference `0.490 ms` (`2.09M inf/s`, FP32) / `0.744 ms` (`1.38M inf/s`, BF16).
+
 ## Repository Structure
 
 ```text
@@ -295,9 +320,11 @@ isaac-sweeper-ros2/
 │   ├── ros2_closed_loop_report.md   # v2 measured acceptance report (Chinese)
 │   ├── v3_gpu_benchmark.json        # Measured RTX 5090 GPU 1 v3 dynamic & throughput JSON
 │   ├── v4_rl_ppo_benchmark.json     # Measured RTX 5090 GPU 1 v4 4-way & PPO inference JSON
-│   └── v5_sim2real_benchmark.json   # Measured RTX 5090 GPU 1 v5 3-seed & 1,000-ep stress JSON
+│   ├── v5_sim2real_benchmark.json   # Measured RTX 5090 GPU 1 v5 3-seed & 1,000-ep stress JSON
+│   └── v6_multimodal_benchmark.json # Measured RTX 5090 GPU 1 v6 CNN+LiDAR & occlusion JSON
 ├── src/
 │   ├── benchmark_mppi_v3.py         # v3 dynamic pedestrian & RTX 5090 CUDA Graph benchmark
+│   ├── benchmark_multimodal_v6.py   # v6 multimodal, 1,000-ep occlusion & BF16/FP32 bench
 │   ├── benchmark_planners.py        # 6-scenario Pure Pursuit / DWA / Smoothed+DWA benchmark
 │   ├── benchmark_ppo_v4.py          # v4 4-way benchmark (DWA/SmDWA/MPPI/PPO) & GPU timing
 │   ├── benchmark_sim2real_v5.py     # v5 clean 8-scene & 1,000-ep Sim-to-Real stress bench
@@ -305,12 +332,15 @@ isaac-sweeper-ros2/
 │   ├── dwa_local_planner.py         # Pure-Python DWA local planner & Costmap2D (inflation)
 │   ├── dynamic_obstacles.py         # Constant-velocity & ping-pong moving pedestrian models
 │   ├── mppi_controller.py           # Vectorized GPU-MPPI (PyTorch CUDA) + NumPy CPU fallback
+│   ├── multimodal_nav_policy.py     # Pure-NumPy v6 32x32 CNN + 36-ray LiDAR fusion policy
+│   ├── multimodal_weights_v6.npz    # Lightweight exported v6 actor weights (186.5 KB, < 800 KB)
 │   ├── path_smoother.py             # Gradient / cubic-spline / hybrid smoother with safe fallback
 │   ├── rl_ppo_env.py                # GPU-vectorized 2D dynamic avoidance RL env (B=1024, CUDA)
 │   ├── rl_ppo_policy.py             # Pure-NumPy v4/v5 PPO inference policy (zero PyTorch deps)
 │   ├── rl_ppo_weights_v4.npz        # Lightweight exported v4 actor weights (93.2 KB, < 500 KB)
 │   ├── rl_ppo_weights_v5.npz        # Lightweight exported v5 actor weights (93.4 KB, < 500 KB)
 │   ├── safety_shield.py             # Pure-NumPy sub-ms 2D CBF / forward TTC safety filter
+│   ├── train_multimodal_v6.py       # PyTorch CUDA BF16 multimodal PPO trainer (.pt outside Git)
 │   ├── train_ppo_v4.py              # PyTorch CUDA PPO v4 trainer (.pt saved outside Git)
 │   ├── train_ppo_v5.py              # PyTorch CUDA 3-seed CAPS-PPO Sim-to-Real v5 trainer
 │   ├── ros2_env.sh.example          # Sanitized environment template (copy to src/ros2_env.sh)
@@ -332,6 +362,7 @@ isaac-sweeper-ros2/
 │   ├── test_path_smoother.py        # Inflation decay, smoother & collision-safe fallback tests
 │   ├── test_rl_ppo_policy.py        # Pure-NumPy PPO weights, obs rotation, bounds & parity tests
 │   ├── test_v5_sim2real_shield.py   # Safety shield, smoothness, perturbation & v5 parity tests
+│   ├── test_multimodal_v6.py        # Egocentric grid, NumPy Conv2D, occlusion & v6 parity tests
 │   └── test_control_and_geometry.py # sector_min, stuck recovery, sanitize_cmd_vel, drain, ray cast
 ├── LICENSE                          # MIT License
 ├── README.md                        # English documentation (this file)
